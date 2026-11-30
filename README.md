@@ -1,3 +1,10 @@
+> **About this branch (`combined`)**
+> This is the original [ha-eon-next-home](https://github.com/callumeveratt/ha-eon-next-home) integration by Callum Everatt (v1.3.4, MIT licence) with two proposed fixes applied together, as a working reference for review:
+> - **[#6](https://github.com/callumeveratt/ha-eon-next-home/pull/6)** (by radicalmachine): splits the consumption backfill so E.ON Next's gateway no longer returns 504 Gateway Time-out, allowing half-hourly usage and cost to import.
+> - **[#7](https://github.com/callumeveratt/ha-eon-next-home/pull/7)**: exposes every planned smart-charge slot (start, end, kWh) instead of only the first start and last end, plus a *Smart Charge Slot Active* sensor that is on only during a planned slot.
+>
+> Running together on a live Home Assistant install with a Škoda Enyaq on E.ON Next Drive since 30 Nov 2026. All credit for the integration goes to the original author.
+
 <p align="center">
   <img src="icon.png" alt="E.ON Next Home" width="160"/>
 </p>
