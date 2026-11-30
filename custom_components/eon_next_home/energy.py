@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
+import aiohttp
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import (
     StatisticData,
@@ -29,7 +30,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -37,11 +38,15 @@ from .const import (
     CONF_STATISTICS_VERSION,
     CONSUMPTION_BACKFILL_DAYS,
     CONSUMPTION_OVERLAP_DAYS,
+    CONSUMPTION_RETRY_INTERVAL,
     CONSUMPTION_SCAN_INTERVAL,
     DOMAIN,
+    GATEWAY_TIMEOUT_STATUSES,
     MEASUREMENT_FILTERS,
     MEASUREMENTS_CHUNK_DAYS,
+    MEASUREMENTS_MIN_SPLIT_HOURS,
     MEASUREMENTS_PAGE_SIZE,
+    MEASUREMENTS_PROBE_DAYS,
     QUERY_MEASUREMENTS,
     QUERY_TARIFFS,
     STATISTICS_VERSION,
@@ -257,6 +262,15 @@ def _floor_hour(when: datetime) -> datetime:
     return when.replace(minute=0, second=0, microsecond=0)
 
 
+def _is_gateway_timeout(err: UpdateFailed) -> bool:
+    """Whether a failed query was E.ON's gateway timing out (502/503/504)."""
+    cause = err.__cause__
+    return (
+        isinstance(cause, aiohttp.ClientResponseError)
+        and cause.status in GATEWAY_TIMEOUT_STATUSES
+    )
+
+
 class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | None]]):
     """Imports half-hourly meter readings as external statistics.
 
@@ -300,8 +314,16 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
             # Imports from an older version may have gaps, so start them again
             full = self._entry.data.get(CONF_STATISTICS_VERSION, 1) < STATISTICS_VERSION
             latest: dict[str, datetime | None] = {}
-            for fuel in self.fuels:
-                latest[fuel] = await self._async_import_fuel(fuel, full)
+            try:
+                for fuel in self.fuels:
+                    latest[fuel] = await self._async_import_fuel(fuel, full)
+            except UpdateFailed:
+                # Progress is saved a week at a time, so an hour from now the
+                # import carries on from where it stopped rather than waiting
+                # a full day to try again
+                self.update_interval = timedelta(minutes=CONSUMPTION_RETRY_INTERVAL)
+                raise
+            self.update_interval = timedelta(minutes=CONSUMPTION_SCAN_INTERVAL)
             if full:
                 data = {**self._entry.data, CONF_STATISTICS_VERSION: STATISTICS_VERSION}
                 data.pop(CONF_BACKFILL_PROGRESS, None)
@@ -447,9 +469,9 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
         # through years of empty weeks before supply started
         firsts: dict[str, datetime] = {}
         for property_id in self._tariffs.property_ids:
-            first = await self._async_query_measurements(property_id, fuel, start, end, 1)
+            first = await self._async_find_first_reading(property_id, fuel, start, end)
             if first:
-                firsts[property_id] = first[0].start
+                firsts[property_id] = first
         if not firsts:
             return
 
@@ -461,7 +483,7 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
             for property_id, first in firsts.items():
                 if first >= chunk_end:
                     continue
-                chunk = await self._async_query_measurements(
+                chunk = await self._async_query_split_on_timeout(
                     property_id, fuel, chunk_start, chunk_end, MEASUREMENTS_PAGE_SIZE
                 )
                 if any(r.cost is None for r in chunk):
@@ -483,11 +505,86 @@ class EonNextConsumptionCoordinator(DataUpdateCoordinator[dict[str, datetime | N
         while day_start < end:
             await asyncio.sleep(1)
             day_end = min(day_start + timedelta(days=1), end)
-            readings += await self._async_query_measurements(
+            readings += await self._async_query_split_on_timeout(
                 property_id, fuel, day_start, day_end, MEASUREMENTS_PAGE_SIZE
             )
             day_start = day_end
         return readings
+
+    async def _async_find_first_reading(
+        self, property_id: str, fuel: str, start: datetime, end: datetime
+    ) -> datetime | None:
+        """Return the start of the earliest reading between `start` and `end`.
+
+        Asking for the first reading across the whole range in one query makes
+        E.ON's gateway time out on a two-year backfill (HTTP 504), so this
+        looks one window at a time, oldest first, and stops at the first
+        window that has anything in it. If a window times out, the window is
+        halved (down to MEASUREMENTS_MIN_SPLIT_HOURS) and kept at that size
+        for the rest of the search.
+        """
+        window = timedelta(days=MEASUREMENTS_PROBE_DAYS)
+        smallest = timedelta(hours=MEASUREMENTS_MIN_SPLIT_HOURS)
+        window_start = start
+        while window_start < end:
+            window_end = min(window_start + window, end)
+            try:
+                first = await self._async_query_measurements(
+                    property_id, fuel, window_start, window_end, 1
+                )
+            except UpdateFailed as err:
+                if not _is_gateway_timeout(err) or window / 2 < smallest:
+                    raise
+                window = timedelta(hours=int(window.total_seconds() // 3600) // 2)
+                _LOGGER.info(
+                    "E.ON Next timed out looking for the first %s reading; "
+                    "searching %s at a time instead",
+                    fuel,
+                    window,
+                )
+                await asyncio.sleep(2)
+                continue
+            if first:
+                return first[0].start
+            window_start = window_end
+            if window_start < end:
+                await asyncio.sleep(1)  # be gentle during a backfill
+        return None
+
+    async def _async_query_split_on_timeout(
+        self, property_id: str, fuel: str, start: datetime, end: datetime, limit: int
+    ) -> list[Reading]:
+        """Query a range, halving it and retrying if E.ON's gateway times out.
+
+        A 502/503/504 here comes from the nginx gateway in front of Kraken
+        giving up on a slow query, not from a bad request, so a smaller range
+        usually succeeds. Ranges are split on whole hours so no hour is ever
+        divided between two queries, down to MEASUREMENTS_MIN_SPLIT_HOURS;
+        below that the error is raised and the import tries again later.
+        """
+        try:
+            return await self._async_query_measurements(property_id, fuel, start, end, limit)
+        except UpdateFailed as err:
+            if not _is_gateway_timeout(err):
+                raise
+            half_hours = int((end - start).total_seconds() // 3600) // 2
+            if half_hours < MEASUREMENTS_MIN_SPLIT_HOURS:
+                raise
+            middle = start + timedelta(hours=half_hours)
+            _LOGGER.info(
+                "E.ON Next timed out on %s readings %s to %s; retrying as two smaller queries",
+                fuel,
+                start,
+                end,
+            )
+            await asyncio.sleep(2)
+            first_half = await self._async_query_split_on_timeout(
+                property_id, fuel, start, middle, limit
+            )
+            await asyncio.sleep(1)
+            return first_half + await self._async_query_split_on_timeout(
+                property_id, fuel, middle, end, limit
+            )
 
     async def _async_query_measurements(
         self, property_id: str, fuel: str, start: datetime, end: datetime, limit: int

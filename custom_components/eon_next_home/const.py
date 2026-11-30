@@ -95,6 +95,20 @@ MEASUREMENTS_PAGE_SIZE = 1000
 # readings are fetched a week at a time, and a week that still lacks costs is
 # fetched again a day at a time.
 MEASUREMENTS_CHUNK_DAYS = 7
+
+# Looking for the first reading across the whole backfill window in one query
+# makes E.ON's gateway time out (HTTP 504) on long histories, so it is done a
+# window at a time, oldest first
+MEASUREMENTS_PROBE_DAYS = 30
+
+# When E.ON's gateway times out (502/503/504) a query is split in half and
+# retried, down to this many hours, before the import gives up for this run
+MEASUREMENTS_MIN_SPLIT_HOURS = 6
+GATEWAY_TIMEOUT_STATUSES = (502, 503, 504)
+
+# After a failed import, try again this soon instead of waiting a whole day
+CONSUMPTION_RETRY_INTERVAL = 60  # minutes
+
 # Bump to make every install re-import its full history once (e.g. after a
 # fix to how readings are fetched).
 STATISTICS_VERSION = 2
