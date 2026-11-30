@@ -36,6 +36,7 @@ class EonNextEVSensorDescription(SensorEntityDescription):
     """Sensor description with a value extractor callable."""
 
     value_fn: Callable[[dict[str, Any]], Any] = lambda _: None
+    attrs_fn: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None
 
 
 def _first_ev_device(data: dict) -> dict:
@@ -47,6 +48,21 @@ def _first_ev_device(data: dict) -> dict:
 
 def _dispatches(data: dict) -> list[dict]:
     return data.get("plannedDispatches") or []
+
+
+def _dispatch_attrs(data: dict) -> dict[str, Any]:
+    """Every planned dispatch slot, not just the first start and last end.
+    """
+    slots = [
+        {
+            "start": d.get("start"),
+            "end": d.get("end"),
+            "energy_kwh": round(abs(float(d["delta"])), 2) if d.get("delta") not in (None, "") else None,
+            "source": (d.get("meta") or {}).get("source"),
+        }
+        for d in _dispatches(data)
+    ]
+    return {"slot_count": len(slots), "slots": slots}
 
 
 def _flex(data: dict) -> dict:
@@ -79,6 +95,7 @@ SENSOR_DESCRIPTIONS: tuple[EonNextEVSensorDescription, ...] = (
             if (disp := _dispatches(d))
             else None
         ),
+        attrs_fn=_dispatch_attrs,
     ),
     EonNextEVSensorDescription(
         key="next_dispatch_end",
@@ -174,6 +191,17 @@ class EonNextEVSensor(CoordinatorEntity[EonNextEVCoordinator], SensorEntity):
             return None
         try:
             return self.entity_description.value_fn(self.coordinator.data)
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Extra attributes (the full slot list on the window-start sensor)."""
+        fn = self.entity_description.attrs_fn
+        if fn is None or not self.coordinator.data:
+            return None
+        try:
+            return fn(self.coordinator.data)
         except (KeyError, TypeError, ValueError):
             return None
 

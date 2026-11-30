@@ -11,8 +11,9 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntityDescription,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt as dt_util
 
@@ -67,6 +68,7 @@ async def async_setup_entry(
         EonNextEVBinarySensor(data.ev, description)
         for description in BINARY_SENSOR_DESCRIPTIONS
     ]
+    entities.append(EonNextSlotActiveBinarySensor(data.ev))
     electricity = (data.tariffs.data or {}).get("electricity")
     if electricity and electricity.is_time_of_use:
         entities.append(EonNextOffPeakBinarySensor(data.tariffs))
@@ -100,6 +102,87 @@ class EonNextEVBinarySensor(CoordinatorEntity[EonNextEVCoordinator], BinarySenso
             return self.entity_description.value_fn(self.coordinator.data)
         except (KeyError, TypeError):
             return None
+
+
+class EonNextSlotActiveBinarySensor(CoordinatorEntity[EonNextEVCoordinator], BinarySensorEntity):
+    """On only while 'now' is inside one of E.ON's planned dispatch slots.
+
+    The coordinator polls every few minutes, so this also schedules a refresh at
+    each slot boundary so it switches on time.
+    """
+
+    _attr_attribution = ATTRIBUTION
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:flash-clock"
+    _attr_name = "Smart Charge Slot Active"
+
+    def __init__(self, coordinator: EonNextEVCoordinator) -> None:
+        """Initialise the binary sensor."""
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.account_number}_slot_active"
+        self._attr_device_info = coordinator.device_info
+        self._unsub_boundary: CALLBACK_TYPE | None = None
+
+    def _slots(self) -> list[tuple[Any, Any]]:
+        slots = []
+        for d in (self.coordinator.data or {}).get("plannedDispatches") or []:
+            start = dt_util.parse_datetime(d.get("start") or "")
+            end = dt_util.parse_datetime(d.get("end") or "")
+            if start and end:
+                slots.append((start, end))
+        return sorted(slots)
+
+    @property
+    def is_on(self) -> bool | None:
+        """Return True if now is inside a planned slot."""
+        if not self.coordinator.data:
+            return None
+        now = dt_util.utcnow()
+        return any(start <= now < end for start, end in self._slots())
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """The current slot's end and the next slot's start."""
+        now = dt_util.utcnow()
+        slots = self._slots()
+        current = next(((s, e) for s, e in slots if s <= now < e), None)
+        upcoming = next((s for s, _ in slots if s > now), None)
+        return {
+            "current_slot_end": current[1].isoformat() if current else None,
+            "next_slot_start": upcoming.isoformat() if upcoming else None,
+        }
+
+    def _schedule_next_boundary(self) -> None:
+        if self._unsub_boundary:
+            self._unsub_boundary()
+            self._unsub_boundary = None
+        now = dt_util.utcnow()
+        times = [t for pair in self._slots() for t in pair if t > now]
+        if times and self.hass:
+            self._unsub_boundary = async_track_point_in_utc_time(self.hass, self._boundary_hit, min(times))
+
+    @callback
+    def _boundary_hit(self, _now: Any) -> None:
+        self._unsub_boundary = None
+        self.async_write_ha_state()
+        self._schedule_next_boundary()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._schedule_next_boundary()
+        super()._handle_coordinator_update()
+
+    async def async_added_to_hass(self) -> None:
+        """Schedule the first boundary once added."""
+        await super().async_added_to_hass()
+        self._schedule_next_boundary()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Cancel any pending boundary callback."""
+        if self._unsub_boundary:
+            self._unsub_boundary()
+            self._unsub_boundary = None
+        await super().async_will_remove_from_hass()
 
 
 class EonNextOffPeakBinarySensor(EonNextTariffEntity, BinarySensorEntity):

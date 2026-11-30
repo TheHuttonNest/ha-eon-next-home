@@ -43,7 +43,7 @@ Costs are E.ON Next's own half-hourly figures at your tariff's rates, VAT includ
 |--------|-------------|----------|
 | Smart Charge Status | Device registration status (`Live` / `Suspended`) | — |
 | Vehicle | Your registered EV name (e.g. Audi Q4 e-tron) | Diagnostic |
-| Smart Charge Window Start | Start time of the next planned charging window | — |
+| Smart Charge Window Start | Start time of the next planned charging window. Attributes `slots` (every planned slot: `start`, `end`, `energy_kwh`, `source`) and `slot_count` | — |
 | Smart Charge Window End | End time of the last planned charging window | — |
 | Smart Charge Energy | Total kWh planned for the upcoming session | — |
 | Battery Capacity | Vehicle battery size (kWh) | Diagnostic |
@@ -61,6 +61,7 @@ On time-of-use tariffs such as Next Drive, the current rate changes at the exact
 |--------|-------------|
 | Charger Online | Whether the smart charger has an active connection to E.ON Next's servers |
 | Smart Charging Scheduled | Whether dispatch windows are currently planned |
+| Smart Charge Slot Active | On only while now is inside one of the planned slots (so gaps between split slots read as off). Switches exactly at each slot boundary. Attributes `current_slot_end`, `next_slot_start` |
 | Smart Charge Device Active | Whether the Kraken device is registered and live |
 | Electricity Off-Peak | On during the tariff's cheapest window (e.g. 00:00–06:00 on Next Drive). Only created on time-of-use tariffs |
 
