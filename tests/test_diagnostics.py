@@ -17,6 +17,7 @@ from custom_components.eon_next_home.const import (
     CONF_SCAN_INTERVAL,
     CONF_TOKEN,
     CONF_TOKEN_EXPIRY,
+    CONF_VEHICLE_ID,
     DOMAIN,
 )
 from custom_components.eon_next_home.diagnostics import (
@@ -78,6 +79,7 @@ def entry(hass):
             CONF_TOKEN_EXPIRY: 1796400000,
             CONF_ACCOUNT_NUMBER: "A-E923A55B",
             CONF_DEVICE_ID: "00000000-0002-4300-8080-0000000134a6",
+            CONF_VEHICLE_ID: "00000000-0002-4300-8080-00000001409a",
         },
         options={CONF_SCAN_INTERVAL: 5},
     )
@@ -170,6 +172,7 @@ async def test_secrets_and_identifiers_are_removed(hass, entry) -> None:
         "jwt-secret",
         "A-E923A55B",
         "0000000134a6",
+        "00000001409a",
         "Dad's Enyaq",
     ):
         assert secret not in text
@@ -184,6 +187,7 @@ async def test_secrets_and_identifiers_are_removed(hass, entry) -> None:
             CONF_TOKEN_EXPIRY: 1796400000,
             CONF_ACCOUNT_NUMBER: R,
             CONF_DEVICE_ID: R,
+            CONF_VEHICLE_ID: R,
         },
         "options": {CONF_SCAN_INTERVAL: 5},
     }
@@ -258,16 +262,23 @@ async def test_before_the_first_tariff_read(hass, entry) -> None:
 async def test_identifiers_in_an_error_message_are_removed(hass, entry) -> None:
     _load(hass, entry)
     entry.runtime_data.ev.last_exception = RuntimeError(
-        "No account A-E923A55B; device 00000000-0002-4300-8080-0000000134a6; token jwt-secret"
+        "No account A-E923A55B; device 00000000-0002-4300-8080-0000000134a6; "
+        "car 00000000-0002-4300-8080-00000001409a; token jwt-secret"
     )
     result = await async_get_config_entry_diagnostics(hass, entry)
 
     assert (
         result["ev"]["last_exception"]
-        == f"RuntimeError('No account {R}; device {R}; token {R}')"
+        == f"RuntimeError('No account {R}; device {R}; car {R}; token {R}')"
     )
     text = json.dumps(result, cls=JSONEncoder)
-    for secret in ("sk_live_secret", "jwt-secret", "A-E923A55B", "0000000134a6"):
+    for secret in (
+        "sk_live_secret",
+        "jwt-secret",
+        "A-E923A55B",
+        "0000000134a6",
+        "00000001409a",
+    ):
         assert secret not in text
 
 

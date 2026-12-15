@@ -11,7 +11,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import ATTRIBUTION
+from .const import ATTRIBUTION, MUTATION_SMART_CONTROL
 from .coordinator import EonNextEVCoordinator, _ev_device
 from .energy import EonNextConfigEntry, offer
 
@@ -19,16 +19,6 @@ _LOGGER = logging.getLogger(__name__)
 
 # Changes from this platform are sent to E.ON one at a time
 PARALLEL_UPDATES = 1
-
-# Input type: SmartControlInput { deviceId: ID!, action: SmartControlAction! }
-# SmartControlAction enum values: SUSPEND | UNSUSPEND
-MUTATION_SMART_CONTROL = """
-mutation UpdateSmartControl($deviceId: ID!, $action: SmartControlAction!) {
-  updateDeviceSmartControl(input: { deviceId: $deviceId, action: $action }) {
-    id
-  }
-}
-"""
 
 # Input type: UpdateBoostChargeInput { deviceId: String!, action: UpdateBoostChargeAction! }
 # UpdateBoostChargeAction enum values: BOOST | CANCEL
@@ -135,23 +125,26 @@ class EonNextEVBoostChargeSwitch(CoordinatorEntity[EonNextEVCoordinator], Switch
         # Raise rather than log, so the UI and any automation calling the
         # service see that E.ON didn't take the change
         verb = "start" if action == "BOOST" else "cancel"
-        try:
-            device_id = await _linked_device_id(
-                self.coordinator, f"{verb} the boost charge"
-            )
-        except HomeAssistantError:
-            self._rollback()
-            raise
-        try:
-            await self.coordinator.async_graphql_mutation(
-                MUTATION_BOOST_CHARGE,
-                {"deviceId": device_id, "action": action},
-            )
-        except (HomeAssistantError, aiohttp.ClientError, TimeoutError) as err:
-            self._rollback()
-            raise HomeAssistantError(
-                f"Couldn't {verb} the boost charge: {err}"
-            ) from err
+        # Held from finding the car to sending: another car can't be chosen
+        # in between
+        async with self.coordinator.command_lock:
+            try:
+                device_id = await _linked_device_id(
+                    self.coordinator, f"{verb} the boost charge"
+                )
+            except HomeAssistantError:
+                self._rollback()
+                raise
+            try:
+                await self.coordinator.async_graphql_mutation(
+                    MUTATION_BOOST_CHARGE,
+                    {"deviceId": device_id, "action": action},
+                )
+            except (HomeAssistantError, aiohttp.ClientError, TimeoutError) as err:
+                self._rollback()
+                raise HomeAssistantError(
+                    f"Couldn't {verb} the boost charge: {err}"
+                ) from err
         await self.coordinator.async_request_refresh()
 
 
@@ -214,20 +207,25 @@ class EonNextEVSmartControlSwitch(
         # Raise rather than log, so the UI and any automation calling the
         # service see that E.ON didn't take the change
         verb = "resume" if on else "suspend"
-        device_id = await _linked_device_id(self.coordinator, f"{verb} smart charging")
-        self._optimistic_on = on
-        self.async_write_ha_state()
-        try:
-            await self.coordinator.async_graphql_mutation(
-                MUTATION_SMART_CONTROL,
-                {"deviceId": device_id, "action": "UNSUSPEND" if on else "SUSPEND"},
+        # Held from finding the car to sending: another car can't be chosen
+        # in between
+        async with self.coordinator.command_lock:
+            device_id = await _linked_device_id(
+                self.coordinator, f"{verb} smart charging"
             )
-        except (HomeAssistantError, aiohttp.ClientError, TimeoutError) as err:
-            self._optimistic_on = None
+            self._optimistic_on = on
             self.async_write_ha_state()
-            raise HomeAssistantError(
-                f"Couldn't {verb} E.ON smart charging: {err}"
-            ) from err
+            try:
+                await self.coordinator.async_graphql_mutation(
+                    MUTATION_SMART_CONTROL,
+                    {"deviceId": device_id, "action": "UNSUSPEND" if on else "SUSPEND"},
+                )
+            except (HomeAssistantError, aiohttp.ClientError, TimeoutError) as err:
+                self._optimistic_on = None
+                self.async_write_ha_state()
+                raise HomeAssistantError(
+                    f"Couldn't {verb} E.ON smart charging: {err}"
+                ) from err
         await self.coordinator.async_request_refresh()
 
 

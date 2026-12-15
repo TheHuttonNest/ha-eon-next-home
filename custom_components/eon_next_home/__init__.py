@@ -93,6 +93,7 @@ REPLAN_SCHEMA = vol.Schema(
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.NUMBER,
+    Platform.SELECT,
     Platform.SENSOR,
     Platform.SWITCH,
     Platform.TIME,
@@ -306,6 +307,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: EonNextConfigEntry) -> b
         entry.async_create_background_task(
             hass, history.async_refresh(), f"{DOMAIN}_charging_history"
         )
+        entry.async_on_unload(coordinator.async_add_listener(history.follow_car))
 
     # Meter details only describe the meter devices, so a failure doesn't stop
     # setup. It is awaited so the devices start with their make and model.

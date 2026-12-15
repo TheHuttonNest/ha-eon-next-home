@@ -11,6 +11,9 @@ CONF_TOKEN = "token"
 CONF_TOKEN_EXPIRY = "token_expiry"  # Unix timestamp
 CONF_ACCOUNT_NUMBER = "account_number"
 CONF_DEVICE_ID = "device_id"
+# The car chosen with the Vehicle Choice select, for accounts with more than one
+# car registered for smart charging. Absent: the first car E.ON lists, as before
+CONF_VEHICLE_ID = "vehicle_id"
 # Set on entries made before 1.6 (by the minor-version migration): the device
 # keeps taking its name from the car E.ON is linked to, as it always did, so
 # nothing is renamed. New entries name the device DEVICE_NAME instead, which
@@ -314,7 +317,18 @@ query GetDevicePreferences($accountNumber: String!) {
     id
     name
     deviceType
+    status { isSuspended }
     preferences { schedules { dayOfWeek time max } }
+  }
+}
+"""
+
+# Input type: SmartControlInput { deviceId: ID!, action: SmartControlAction! }
+# SmartControlAction enum values: SUSPEND | UNSUSPEND
+MUTATION_SMART_CONTROL = """
+mutation UpdateSmartControl($deviceId: ID!, $action: SmartControlAction!) {
+  updateDeviceSmartControl(input: { deviceId: $deviceId, action: $action }) {
+    id
   }
 }
 """

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -36,6 +37,7 @@ def _switch(data, ev_device_id="EV1", device_id="DEV1", linked="EV1"):
         async_graphql_mutation=AsyncMock(),
         async_request_refresh=AsyncMock(),
         async_add_listener=lambda *a, **k: lambda: None,
+        command_lock=asyncio.Lock(),
     )
     switch = EonNextEVSmartControlSwitch(coordinator)
     switch.async_write_ha_state = lambda: None
@@ -156,3 +158,18 @@ def test_mutation_shape() -> None:
         in MUTATION_SMART_CONTROL
     )
     assert "$deviceId: ID!" in MUTATION_SMART_CONTROL
+
+
+async def test_holds_the_command_lock_from_finding_the_car_to_sending() -> None:
+    # Another car can't be chosen in between
+    switch, coord = _switch(_data(False))
+
+    async def locked(*_):
+        assert coord.command_lock.locked()
+        return "EV1"
+
+    coord.async_linked_vehicle_id = AsyncMock(side_effect=locked)
+    coord.async_graphql_mutation = AsyncMock(side_effect=locked)
+    await switch.async_turn_off()
+    coord.async_graphql_mutation.assert_awaited_once()
+    assert not coord.command_lock.locked()

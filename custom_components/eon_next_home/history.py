@@ -10,7 +10,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -20,6 +20,7 @@ from .coordinator import (
     RATE_LIMIT_ERROR,
     EonNextEVCoordinator,
     RidesOutBlips,
+    _chosen_first,
     _ev_device,
 )
 
@@ -142,8 +143,30 @@ class EonNextChargingHistoryCoordinator(
             update_interval=timedelta(minutes=HISTORY_SCAN_INTERVAL),
         )
         self._ev = ev
+        self._car: str | None = ev.ev_device_id
+
+    @callback
+    def follow_car(self) -> None:
+        """Fetch again as soon as the EV entities move to another car.
+
+        Registered as a listener on the EV coordinator. The sessions shown are
+        one car's, so after a switch (in the app, by E.ON, or with the Vehicle
+        Choice select) they'd otherwise be the old car's until the next fetch.
+        """
+        if self._ev.ev_device_id != self._car:
+            self._car = self._ev.ev_device_id
+            # The old car's sessions go at once, so a fetch that's rate
+            # limited can't keep them. The completed slots are the account's,
+            # not a car's (E.ON doesn't say which car), so they stay
+            if self.data:
+                self.data = {**self.data, "sessions": []}
+                self.async_update_listeners()
+            self.hass.async_create_task(self.async_request_refresh())
 
     async def _async_update_data(self) -> dict[str, Any]:
+        # The sessions shown are the car the EV entities show, whatever order
+        # E.ON lists the cars in this time
+        car = self._ev.ev_device_id
         try:
             data = await self._ev.async_graphql_query(
                 QUERY_CHARGING_HISTORY, {"accountNumber": self._ev.account_number}
@@ -157,6 +180,15 @@ class EonNextChargingHistoryCoordinator(
                 timedelta(minutes=HISTORY_SCAN_INTERVAL),
             )
         self._note_good_poll()
+        if self._ev.ev_device_id != car:
+            # The car changed while this was out: follow_car has dropped the
+            # old car's sessions and asked again, so don't put them back
+            return self.data
+        devices = data.get("devices") or []
+        if car and not any(d.get("id") == car for d in devices):
+            # E.ON didn't list the car shown: no sessions rather than another's
+            data = {**data, "devices": []}
+        data = _chosen_first(data, car)
         return {
             "sessions": parse_sessions(data),
             "completed": parse_completed(data, dt_util.utcnow()),
