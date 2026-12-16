@@ -312,6 +312,54 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             },
         )
 
+    async def async_set_device_preferences(
+        self,
+        device_id: str,
+        target_soc: int | None = None,
+        ready_by: str | None = None,
+    ) -> None:
+        """Set one car's target charge and/or ready-by time by its device ID.
+
+        For accounts with several cars: unlike async_set_charge_preferences,
+        this writes to the given car, not whichever one E.ON lists first. A
+        value that isn't given is sent back as E.ON holds it now. The
+        preferences are read back afterwards; raises HomeAssistantError if
+        E.ON no longer lists the car or didn't keep the new values.
+        """
+        if target_soc is None and ready_by is None:
+            raise HomeAssistantError("Give a target charge, a ready-by time or both")
+        async with self._prefs_lock:
+            self._prefs_version += 1
+            self._prefs_writing += 1
+            try:
+                now = await self._async_read_preferences()
+                car = _device_by_id(now, device_id)
+                if car is None:
+                    raise HomeAssistantError(
+                        "E.ON Next no longer lists this car; nothing was changed"
+                    )
+                current = describe_preferences(_schedules_of(car))
+                target = int(
+                    target_soc
+                    if target_soc is not None
+                    else current["target_charge"] or DEFAULT_TARGET_SOC
+                )
+                when = (ready_by or current["ready_by"] or DEFAULT_READY_BY)[:5]
+                await self.async_set_preferences(when, target, device_id)
+                back = await self._async_read_preferences()
+                kept = describe_preferences(
+                    _schedules_of(_device_by_id(back, device_id) or {})
+                )
+                if kept["target_charge"] != target or kept["ready_by"] != when:
+                    raise HomeAssistantError(
+                        f"E.ON Next didn't keep {target}% by {when}; it holds "
+                        f"{kept['target_charge']}% by {kept['ready_by']}"
+                    )
+            finally:
+                self._prefs_writing -= 1
+        self._start_busy()
+        await self.async_request_refresh()
+
     async def async_set_charge_preferences(
         self,
         target_soc: int | None = None,
@@ -889,7 +937,9 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                         )
                     ).get("flexPlannedDispatches") or []
                 except UpdateFailed as err:
-                    _LOGGER.debug("Plan for another car not read (%s); keeping last", err)
+                    _LOGGER.debug(
+                        "Plan for another car not read (%s); keeping last", err
+                    )
                     plan = (previous.get(car_id) or {}).get("plan") or []
             fleet.append({**device, "plan": plan})
         return fleet
@@ -1234,6 +1284,13 @@ def _reading(value: Any) -> float | None:
         return float((value or {}).get("value"))
     except (TypeError, ValueError):
         return None
+
+
+def _device_by_id(data: dict[str, Any], device_id: str) -> dict[str, Any] | None:
+    """The device with this ID from a devices(accountNumber) answer, or None."""
+    return next(
+        (d for d in data.get("devices") or [] if d.get("id") == device_id), None
+    )
 
 
 def _schedules_of(ev: dict[str, Any]) -> list[dict[str, Any]]:

@@ -21,7 +21,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import ATTRIBUTION, DEFAULT_READY_BY, DEFAULT_TARGET_SOC, DOMAIN
+from .const import ATTRIBUTION, DOMAIN
 from .coordinator import EonNextEVCoordinator, _schedules_of, describe_preferences
 
 _LOGGER = logging.getLogger(__name__)
@@ -51,54 +51,22 @@ def _find(devices: list[dict[str, Any]] | None, car_id: str) -> dict[str, Any] |
     return next((d for d in devices or [] if d.get("id") == car_id), None)
 
 
-async def async_set_car_preferences(
-    coordinator: EonNextEVCoordinator,
-    car_id: str,
-    target_soc: int | None = None,
-    ready_by: str | None = None,
-) -> None:
-    """Write one car's target and/or ready-by time, then confirm E.ON kept them."""
-    async with coordinator._prefs_lock:  # noqa: SLF001
-        coordinator._prefs_version += 1  # noqa: SLF001
-        coordinator._prefs_writing += 1  # noqa: SLF001
-        try:
-            now = await coordinator._async_read_preferences()  # noqa: SLF001
-            car = _find(now.get("devices"), car_id)
-            if car is None:
-                raise HomeAssistantError(
-                    "E.ON Next no longer lists this car; nothing was changed"
-                )
-            current = describe_preferences(_schedules_of(car))
-            target = int(
-                target_soc
-                if target_soc is not None
-                else current["target_charge"] or DEFAULT_TARGET_SOC
-            )
-            when = (ready_by or current["ready_by"] or DEFAULT_READY_BY)[:5]
-            await coordinator.async_set_preferences(when, target, car_id)
-            back = await coordinator._async_read_preferences()  # noqa: SLF001
-            kept = describe_preferences(_schedules_of(_find(back.get("devices"), car_id) or {}))
-            if kept["target_charge"] != target or kept["ready_by"] != when:
-                raise HomeAssistantError(
-                    f"E.ON Next didn't keep {target}% by {when}; it holds "
-                    f"{kept['target_charge']}% by {kept['ready_by']}"
-                )
-        finally:
-            coordinator._prefs_writing -= 1  # noqa: SLF001
-    coordinator._start_busy()  # noqa: SLF001
-    await coordinator.async_request_refresh()
-
-
 class _FleetEntity(CoordinatorEntity[EonNextEVCoordinator]):
     _attr_attribution = ATTRIBUTION
     _attr_has_entity_name = True
 
-    def __init__(self, coordinator: EonNextEVCoordinator, car: dict[str, Any], key: str) -> None:
+    def __init__(
+        self, coordinator: EonNextEVCoordinator, car: dict[str, Any], key: str
+    ) -> None:
         super().__init__(coordinator)
         self._car_id = car["id"]
-        self._attr_unique_id = f"{coordinator.account_number}_fleet_{self._car_id}_{key}"
+        self._attr_unique_id = (
+            f"{coordinator.account_number}_fleet_{self._car_id}_{key}"
+        )
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{coordinator.account_number}_fleet_{self._car_id}")},
+            identifiers={
+                (DOMAIN, f"{coordinator.account_number}_fleet_{self._car_id}")
+            },
         )
 
     def _car(self) -> dict[str, Any] | None:
@@ -129,7 +97,9 @@ class FleetTargetCharge(_FleetEntity, NumberEntity):
         return self._prefs()["target_charge"]
 
     async def async_set_native_value(self, value: float) -> None:
-        await async_set_car_preferences(self.coordinator, self._car_id, target_soc=int(value))
+        await self.coordinator.async_set_device_preferences(
+            self._car_id, target_soc=int(value)
+        )
 
 
 class FleetReadyBy(_FleetEntity, TimeEntity):
@@ -148,15 +118,17 @@ class FleetReadyBy(_FleetEntity, TimeEntity):
             return None
 
     async def async_set_value(self, value: time) -> None:
-        await async_set_car_preferences(
-            self.coordinator, self._car_id, ready_by=value.strftime("%H:%M")
+        await self.coordinator.async_set_device_preferences(
+            self._car_id, ready_by=value.strftime("%H:%M")
         )
 
 
 class _FleetSwitch(_FleetEntity, SwitchEntity):
     _attr_device_class = SwitchDeviceClass.SWITCH
 
-    def __init__(self, coordinator: EonNextEVCoordinator, car: dict[str, Any], key: str) -> None:
+    def __init__(
+        self, coordinator: EonNextEVCoordinator, car: dict[str, Any], key: str
+    ) -> None:
         super().__init__(coordinator, car, key)
         self._optimistic_on: bool | None = None
 
@@ -199,10 +171,14 @@ class FleetSmartCharging(_FleetSwitch):
         return None if not isinstance(suspended, bool) else not suspended
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._mutate(MUTATION_SMART_CONTROL, "UNSUSPEND", True, "resume smart charging")
+        await self._mutate(
+            MUTATION_SMART_CONTROL, "UNSUSPEND", True, "resume smart charging"
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._mutate(MUTATION_SMART_CONTROL, "SUSPEND", False, "suspend smart charging")
+        await self._mutate(
+            MUTATION_SMART_CONTROL, "SUSPEND", False, "suspend smart charging"
+        )
 
 
 class FleetBoostCharge(_FleetSwitch):
@@ -221,13 +197,19 @@ class FleetBoostCharge(_FleetSwitch):
         car = self._car()
         if car is None:
             return None
-        return any((s.get("type") or "").upper() == "BOOST" for s in car.get("plan") or [])
+        return any(
+            (s.get("type") or "").upper() == "BOOST" for s in car.get("plan") or []
+        )
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self._mutate(MUTATION_BOOST_CHARGE, "BOOST", True, "start the boost charge")
+        await self._mutate(
+            MUTATION_BOOST_CHARGE, "BOOST", True, "start the boost charge"
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self._mutate(MUTATION_BOOST_CHARGE, "CANCEL", False, "cancel the boost charge")
+        await self._mutate(
+            MUTATION_BOOST_CHARGE, "CANCEL", False, "cancel the boost charge"
+        )
 
 
 def fleet_entities(platform: str, coordinator: EonNextEVCoordinator) -> list[Any]:

@@ -955,7 +955,7 @@ def _future_plan(car: dict[str, Any]) -> list[dict[str, Any]]:
         start, end = _iso(slot.get("start")), _iso(slot.get("end"))
         if start and end and end > now:
             slots.append((start, end, slot))
-    return [s for s in sorted(slots, key=lambda x: x[0])]
+    return sorted(slots, key=lambda x: x[0])
 
 
 def _slot_active(car: dict[str, Any]) -> bool:
@@ -976,9 +976,13 @@ class EonNextFleetSensor(CoordinatorEntity[EonNextEVCoordinator], SensorEntity):
         self._car_id = car["id"]
         self._key = key
         self._attr_name = _FLEET_NAMES[key]
-        self._attr_unique_id = f"{coordinator.account_number}_fleet_{self._car_id}_{key}"
+        self._attr_unique_id = (
+            f"{coordinator.account_number}_fleet_{self._car_id}_{key}"
+        )
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, f"{coordinator.account_number}_fleet_{self._car_id}")},
+            identifiers={
+                (DOMAIN, f"{coordinator.account_number}_fleet_{self._car_id}")
+            },
             name=f"E.ON {_car_label(car)}",
             manufacturer=car.get("make") or "E.ON Next",
             model=car.get("model"),
@@ -990,7 +994,9 @@ class EonNextFleetSensor(CoordinatorEntity[EonNextEVCoordinator], SensorEntity):
             self._attr_suggested_display_precision = 0
         elif key in ("window_start", "window_end"):
             self._attr_device_class = SensorDeviceClass.TIMESTAMP
-            self._attr_icon = "mdi:clock-start" if key == "window_start" else "mdi:clock-end"
+            self._attr_icon = (
+                "mdi:clock-start" if key == "window_start" else "mdi:clock-end"
+            )
         else:
             self._attr_icon = "mdi:ev-plug-type2"
 
@@ -1089,7 +1095,8 @@ class EonNextChargingNowSensor(CoordinatorEntity[EonNextEVCoordinator], SensorEn
         managed = [
             c
             for c in fleet
-            if (c.get("status") or {}).get("currentState") == "SMART_CONTROL_IN_PROGRESS"
+            if (c.get("status") or {}).get("currentState")
+            == "SMART_CONTROL_IN_PROGRESS"
         ]
         return _car_label(managed[0]) if managed else "none"
 
@@ -1101,7 +1108,9 @@ class EonNextChargingNowSensor(CoordinatorEntity[EonNextEVCoordinator], SensorEn
                     "state": ((c.get("status") or {}).get("currentState") or "").lower()
                     or None,
                     "slot_active": _slot_active(c),
-                    "next_start": (p[0][0].isoformat() if (p := _future_plan(c)) else None),
+                    "next_start": (
+                        p[0][0].isoformat() if (p := _future_plan(c)) else None
+                    ),
                     "next_end": (p[-1][1].isoformat() if p else None),
                 }
                 for c in self._fleet()
@@ -1144,7 +1153,8 @@ class EonNextFleetSessionSensor(
     def _latest(self) -> dict[str, Any]:
         sessions = self._sessions()
         return next(
-            (x for x in sessions if x.get("energy_kwh")), sessions[0] if sessions else {}
+            (x for x in sessions if x.get("energy_kwh")),
+            sessions[0] if sessions else {},
         )
 
     @property

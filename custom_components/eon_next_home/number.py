@@ -15,6 +15,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import ATTRIBUTION
 from .coordinator import EonNextEVCoordinator
 from .energy import EonNextConfigEntry
+from .fleet import fleet_entities
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,7 +30,6 @@ async def async_setup_entry(
     if coordinator.has_ev:
         async_add_entities([EonNextEVSocNumber(coordinator)])
         # per-car controls
-        from .fleet import fleet_entities
         async_add_entities(fleet_entities("number", coordinator))
 
 
