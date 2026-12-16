@@ -160,4 +160,10 @@ class EonNextChargingHistoryCoordinator(
         return {
             "sessions": parse_sessions(data),
             "completed": parse_completed(data, dt_util.utcnow()),
+            # each car's own sessions (the query already lists every car)
+            "fleet_sessions": {
+                d["id"]: parse_sessions({"devices": [d]})
+                for d in data.get("devices") or []
+                if d.get("deviceType") == "ELECTRIC_VEHICLES" and d.get("id")
+            },
         }

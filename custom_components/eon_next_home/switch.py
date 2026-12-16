@@ -52,6 +52,9 @@ async def async_setup_entry(
                 EonNextEVSmartControlSwitch(coordinator),
             ]
         )
+        # per-car controls
+        from .fleet import fleet_entities
+        async_add_entities(fleet_entities("switch", coordinator))
 
 
 class EonNextEVBoostChargeSwitch(CoordinatorEntity[EonNextEVCoordinator], SwitchEntity):

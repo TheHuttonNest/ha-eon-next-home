@@ -848,6 +848,9 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 **await self.async_graphql_query(QUERY_DISPATCHES, {"deviceId": ev_id}),
             }
 
+        # every car on the account, each with its own plan
+        data = {**data, "ev_fleet": await self._async_fleet(data, ev_id)}
+
         self._sync_device_info(_ev_device(data))
         self._update_vehicle_link_issue(data)
         if self._prefs_writing or self._prefs_version != prefs_version:
@@ -859,6 +862,37 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         if self._adaptive:
             self._adapt_interval(data)
         return _with_legacy_keys(data)
+
+    async def _async_fleet(
+        self, data: dict[str, Any], ev_id: str | None
+    ) -> list[dict[str, Any]]:
+        """every EV on the account with its own planned dispatches.
+
+        Only reads: the car already followed reuses its dispatches, each other car
+        gets one flexPlannedDispatches query. A failed read keeps that car's last plan.
+        """
+        previous = {
+            car.get("id"): car for car in ((self.data or {}).get("ev_fleet") or [])
+        }
+        fleet: list[dict[str, Any]] = []
+        for device in data.get("devices") or []:
+            car_id = device.get("id")
+            if device.get("deviceType") != "ELECTRIC_VEHICLES" or not car_id:
+                continue
+            if car_id == ev_id:
+                plan = data.get("flexPlannedDispatches") or []
+            else:
+                try:
+                    plan = (
+                        await self.async_graphql_query(
+                            QUERY_DISPATCHES, {"deviceId": car_id}
+                        )
+                    ).get("flexPlannedDispatches") or []
+                except UpdateFailed as err:
+                    _LOGGER.debug("Plan for another car not read (%s); keeping last", err)
+                    plan = (previous.get(car_id) or {}).get("plan") or []
+            fleet.append({**device, "plan": plan})
+        return fleet
 
     def _adapt_interval(self, data: dict[str, Any]) -> None:
         """Choose when to poll next (adaptive polling only).

@@ -216,6 +216,18 @@ async def async_setup_entry(
         entities += [
             EonNextEVSensor(data.ev, description) for description in SENSOR_DESCRIPTIONS
         ]
+    # a device per car on the account, with its own plan
+    if data.ev.has_ev:
+        for car in (data.ev.data or {}).get("ev_fleet") or []:
+            entities += [
+                EonNextFleetSensor(data.ev, car, key) for key in FLEET_SENSOR_KEYS
+            ]
+        entities.append(EonNextChargingNowSensor(data.ev))
+        if data.history is not None:
+            entities += [
+                EonNextFleetSessionSensor(data.history, data.ev, car)
+                for car in (data.ev.data or {}).get("ev_fleet") or []
+            ]
     if data.history is not None:
         entities += [
             EonNextLastSessionSensor(data.history, data.ev),
@@ -907,3 +919,245 @@ def _average_rate(tariff: FuelTariff, start: datetime, end: datetime) -> float |
         total += rate * (b - a).total_seconds()
     # Rates are kept to 7 places, like the tariff's own
     return round(total / (end - start).total_seconds(), 7)
+
+
+# ── Every car on the account ────────────────────────────────────────────────────────────────
+
+from homeassistant.helpers.device_registry import DeviceInfo  # noqa: E402
+
+from .const import DOMAIN  # noqa: E402
+
+FLEET_SENSOR_KEYS = ("smart_charge", "battery_level", "window_start", "window_end")
+_FLEET_NAMES = {
+    "smart_charge": "Smart Charge",
+    "battery_level": "Battery Level",
+    "window_start": "Smart Charge Window Start",
+    "window_end": "Smart Charge Window End",
+}
+
+
+def _iso(value: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if value else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _car_label(car: dict[str, Any]) -> str:
+    return " ".join(x for x in (car.get("make"), car.get("model")) if x) or "EV"
+
+
+def _future_plan(car: dict[str, Any]) -> list[dict[str, Any]]:
+    """The car's planned slots that haven't ended yet, in time order."""
+    now = dt_util.utcnow()
+    slots = []
+    for slot in car.get("plan") or []:
+        start, end = _iso(slot.get("start")), _iso(slot.get("end"))
+        if start and end and end > now:
+            slots.append((start, end, slot))
+    return [s for s in sorted(slots, key=lambda x: x[0])]
+
+
+def _slot_active(car: dict[str, Any]) -> bool:
+    now = dt_util.utcnow()
+    return any(start <= now < end for start, end, _ in _future_plan(car))
+
+
+class EonNextFleetSensor(CoordinatorEntity[EonNextEVCoordinator], SensorEntity):
+    """One car on the account (read-only), on its own device."""
+
+    _attr_attribution = ATTRIBUTION
+    _attr_has_entity_name = True
+
+    def __init__(
+        self, coordinator: EonNextEVCoordinator, car: dict[str, Any], key: str
+    ) -> None:
+        super().__init__(coordinator)
+        self._car_id = car["id"]
+        self._key = key
+        self._attr_name = _FLEET_NAMES[key]
+        self._attr_unique_id = f"{coordinator.account_number}_fleet_{self._car_id}_{key}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"{coordinator.account_number}_fleet_{self._car_id}")},
+            name=f"E.ON {_car_label(car)}",
+            manufacturer=car.get("make") or "E.ON Next",
+            model=car.get("model"),
+        )
+        if key == "battery_level":
+            self._attr_native_unit_of_measurement = PERCENTAGE
+            self._attr_device_class = SensorDeviceClass.BATTERY
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+            self._attr_suggested_display_precision = 0
+        elif key in ("window_start", "window_end"):
+            self._attr_device_class = SensorDeviceClass.TIMESTAMP
+            self._attr_icon = "mdi:clock-start" if key == "window_start" else "mdi:clock-end"
+        else:
+            self._attr_icon = "mdi:ev-plug-type2"
+
+    def _car(self) -> dict[str, Any] | None:
+        return next(
+            (
+                c
+                for c in (self.coordinator.data or {}).get("ev_fleet") or []
+                if c.get("id") == self._car_id
+            ),
+            None,
+        )
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._car() is not None
+
+    @property
+    def native_value(self) -> Any:
+        car = self._car()
+        if car is None:
+            return None
+        status = car.get("status") or {}
+        if self._key == "smart_charge":
+            state = status.get("currentState")
+            return state.lower() if isinstance(state, str) and state else None
+        if self._key == "battery_level":
+            return _reading(status.get("stateOfCharge"))
+        plan = _future_plan(car)
+        if not plan:
+            return None
+        return plan[0][0] if self._key == "window_start" else plan[-1][1]
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        car = self._car()
+        if car is None:
+            return None
+        status = car.get("status") or {}
+        if self._key == "battery_level":
+            return {"reading_at": (status.get("stateOfCharge") or {}).get("timestamp")}
+        if self._key != "smart_charge":
+            return None
+        plan = _future_plan(car)
+        limit = status.get("stateOfChargeLimit") or {}
+        return {
+            "vehicle": _car_label(car),
+            "vehicle_id": self._car_id,
+            "followed_by_integration": self._car_id == self.coordinator.ev_device_id,
+            "status": status.get("current"),
+            "suspended": status.get("isSuspended"),
+            "slot_active": _slot_active(car),
+            "charge_limit": limit.get("upperSocLimit"),
+            "battery_size_kwh": car.get("vehicleBatterySize"),
+            "planned_kwh": round(
+                sum(float(s.get("energyAddedKwh") or 0) for _, _, s in plan), 2
+            )
+            if plan
+            else None,
+            "slots": [
+                {
+                    "start": s.get("start"),
+                    "end": s.get("end"),
+                    "type": s.get("type"),
+                    "energy_kwh": s.get("energyAddedKwh"),
+                }
+                for _, _, s in plan
+            ],
+        }
+
+
+class EonNextChargingNowSensor(CoordinatorEntity[EonNextEVCoordinator], SensorEntity):
+    """Which car E.ON is smart-charging now (read-only)."""
+
+    _attr_attribution = ATTRIBUTION
+    _attr_has_entity_name = True
+    _attr_name = "Car Charging Now"
+    _attr_icon = "mdi:car-electric"
+
+    def __init__(self, coordinator: EonNextEVCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.account_number}_fleet_charging_now"
+        self._attr_device_info = coordinator.device_info
+
+    def _fleet(self) -> list[dict[str, Any]]:
+        return (self.coordinator.data or {}).get("ev_fleet") or []
+
+    @property
+    def native_value(self) -> str | None:
+        fleet = self._fleet()
+        if not fleet:
+            return None
+        active = [c for c in fleet if _slot_active(c)]
+        if active:
+            return _car_label(active[0])
+        managed = [
+            c
+            for c in fleet
+            if (c.get("status") or {}).get("currentState") == "SMART_CONTROL_IN_PROGRESS"
+        ]
+        return _car_label(managed[0]) if managed else "none"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return {
+            "cars": {
+                _car_label(c): {
+                    "state": ((c.get("status") or {}).get("currentState") or "").lower()
+                    or None,
+                    "slot_active": _slot_active(c),
+                    "next_start": (p[0][0].isoformat() if (p := _future_plan(c)) else None),
+                    "next_end": (p[-1][1].isoformat() if p else None),
+                }
+                for c in self._fleet()
+            }
+        }
+
+
+class EonNextFleetSessionSensor(
+    CoordinatorEntity[EonNextChargingHistoryCoordinator], SensorEntity
+):
+    """one car's latest E.ON charging session."""
+
+    _attr_attribution = ATTRIBUTION
+    _attr_has_entity_name = True
+    _attr_name = "Last Charging Session"
+    _attr_icon = "mdi:ev-station"
+    _attr_device_class = SensorDeviceClass.ENERGY
+    _attr_native_unit_of_measurement = UnitOfEnergy.KILO_WATT_HOUR
+    _attr_suggested_display_precision = 2
+    _unrecorded_attributes = frozenset({"recent_sessions"})
+
+    def __init__(
+        self,
+        coordinator: EonNextChargingHistoryCoordinator,
+        ev: EonNextEVCoordinator,
+        car: dict[str, Any],
+    ) -> None:
+        super().__init__(coordinator)
+        self._car_id = car["id"]
+        self._attr_unique_id = f"{ev.account_number}_fleet_{self._car_id}_last_session"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"{ev.account_number}_fleet_{self._car_id}")},
+        )
+
+    def _sessions(self) -> list[dict[str, Any]]:
+        return ((self.coordinator.data or {}).get("fleet_sessions") or {}).get(
+            self._car_id
+        ) or []
+
+    def _latest(self) -> dict[str, Any]:
+        sessions = self._sessions()
+        return next(
+            (x for x in sessions if x.get("energy_kwh")), sessions[0] if sessions else {}
+        )
+
+    @property
+    def native_value(self) -> float | None:
+        return self._latest().get("energy_kwh")
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        latest = self._latest()
+        return {
+            "start": latest.get("start"),
+            "end": latest.get("end"),
+            "soc_change": latest.get("soc_change"),
+            "soc_final": latest.get("soc_final"),
+            "recent_sessions": self._sessions(),
+        }

@@ -28,6 +28,9 @@ async def async_setup_entry(
     coordinator: EonNextEVCoordinator = entry.runtime_data.ev
     if coordinator.has_ev:
         async_add_entities([EonNextEVSocNumber(coordinator)])
+        # per-car controls
+        from .fleet import fleet_entities
+        async_add_entities(fleet_entities("number", coordinator))
 
 
 class EonNextEVSocNumber(CoordinatorEntity[EonNextEVCoordinator], NumberEntity):

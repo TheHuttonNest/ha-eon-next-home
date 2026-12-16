@@ -28,6 +28,9 @@ async def async_setup_entry(
     coordinator: EonNextEVCoordinator = entry.runtime_data.ev
     if coordinator.has_ev:
         async_add_entities([EonNextEVReadyByTime(coordinator)])
+        # per-car controls
+        from .fleet import fleet_entities
+        async_add_entities(fleet_entities("time", coordinator))
 
 
 def _parse_time(value: str | None) -> time | None:
