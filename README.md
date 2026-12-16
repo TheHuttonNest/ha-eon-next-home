@@ -126,6 +126,23 @@ On time-of-use tariffs such as Next Drive, the current rate changes at the exact
 
 E.ON keeps the target charge and ready-by time together, so changing one sends the other back as E.ON holds it right now (read fresh, not from the last poll). Every change is then read back from E.ON: if E.ON doesn't keep it, you get an error saying what it shows instead.
 
+### 🚗 Two or more cars
+
+The E.ON Next app can hold more than one car on an account, and E.ON decides by itself which one to smart-charge (the car that's plugged in). The entities above follow one car: the first E.ON lists. As well as those, every car on the account gets its own device, **E.ON _make model_**, with:
+
+| Entity | Description |
+|--------|-------------|
+| Smart Charge | That car's smart-charge state (e.g. `smart_control_in_progress`). Attributes: whether its smart charging is suspended, its charge limit and battery size, its planned slots and the energy planned |
+| Battery Level | That car's state of charge as E.ON last read it (`reading_at` says when) |
+| Smart Charge Window Start / End | Start of that car's next planned slot and end of its last one |
+| Last Charging Session | Energy added in that car's latest session that added any, with `recent_sessions` |
+| Target Charge, Ready By | That car's own preferences. A change goes to that car only, is read back from E.ON and gives an error if E.ON didn't keep it |
+| Smart Charging, Boost Charge | Suspend or resume smart charging, or start or cancel a boost, for that car only |
+
+The account also gets **Car Charging Now**: the car with a slot running now, otherwise the car E.ON is smart-controlling, otherwise `none`.
+
+Each car's plan is one extra read per poll. Every control sends that car's own device ID, so a change can never land on the other car, and nothing here switches or suspends a car you didn't change.
+
 ### ▶️ Actions
 
 | Action | What it does |

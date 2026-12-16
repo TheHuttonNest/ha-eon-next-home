@@ -160,10 +160,12 @@ class EonNextChargingHistoryCoordinator(
         return {
             "sessions": parse_sessions(data),
             "completed": parse_completed(data, dt_util.utcnow()),
-            # each car's own sessions (the query already lists every car)
-            "fleet_sessions": {
-                d["id"]: parse_sessions({"devices": [d]})
+            # Each car's own sessions (the query already lists every car). A
+            # list with an "id" field, not a dict keyed by ID, so diagnostics
+            # redacts the car's device ID like everywhere else
+            "fleet_sessions": [
+                {"id": d["id"], "sessions": parse_sessions({"devices": [d]})}
                 for d in data.get("devices") or []
                 if d.get("deviceType") == "ELECTRIC_VEHICLES" and d.get("id")
-            },
+            ],
         }

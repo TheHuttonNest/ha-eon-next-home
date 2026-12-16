@@ -1146,9 +1146,11 @@ class EonNextFleetSessionSensor(
         )
 
     def _sessions(self) -> list[dict[str, Any]]:
-        return ((self.coordinator.data or {}).get("fleet_sessions") or {}).get(
-            self._car_id
-        ) or []
+        cars = (self.coordinator.data or {}).get("fleet_sessions") or []
+        return next(
+            (c.get("sessions") or [] for c in cars if c.get("id") == self._car_id),
+            [],
+        )
 
     def _latest(self) -> dict[str, Any]:
         sessions = self._sessions()
