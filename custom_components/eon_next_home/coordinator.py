@@ -208,6 +208,10 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         # before one (even of the same car, e.g. to resume its smart
         # charging) can tell it was overtaken
         self._choice = object()
+        # The choice (above) last made and then refreshed: a choice that went
+        # through, or dropping one. A failed hand-over replaces _choice too,
+        # but no refresh follows it
+        self._refreshed_choice = self._choice
 
         # Entries created before the API-key switch have no key; the first
         # token fetch raises ConfigEntryAuthFailed so HA prompts for one.
@@ -318,10 +322,10 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         doesn't or the read fails. The choice is then made in one step, with
         nothing awaited in between, and the entities are refreshed after.
 
-        With more than one car on the account, E.ON plans charging only for a
-        car whose smart charging isn't suspended, so choosing a car also hands
-        smart charging to it: the other cars are suspended and this one
-        resumed (see _hand_smart_charging_to). If E.ON refuses any of that,
+        With more than one car on the account, choosing a car also hands smart
+        charging to it, for accounts where E.ON doesn't move to the plugged-in
+        car by itself: the other cars are suspended and this one resumed (see
+        _hand_smart_charging_to). If E.ON refuses any of that,
         what was sent is undone and the choice isn't made.
         Like every write, the actions and switches go to the car read fresh
         from E.ON, so a refresh that fails afterwards can't send them to a car
@@ -357,6 +361,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 self._entry, data={**self._entry.data, CONF_VEHICLE_ID: vehicle_id}
             )
             self._show_choice(vehicle_id, changed, cars)
+            self._refreshed_choice = self._choice
         await self.async_refresh()
 
     async def async_follow_automatically(self) -> None:
@@ -371,6 +376,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             if self.chosen_vehicle_id is None:
                 return
             self._forget_choice()
+            self._refreshed_choice = self._choice
         await self.async_refresh()
 
     def _forget_choice(self) -> None:
@@ -417,7 +423,17 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             shown = {
                 **shown,
                 "devices": [
-                    {**d, "preferences": fresh.get("preferences")}
+                    {
+                        **d,
+                        "preferences": fresh.get("preferences"),
+                        # Its state read just now too (what Automatic and the
+                        # charging-state entities go by); fields only a full
+                        # poll reads are kept
+                        "status": {
+                            **(d.get("status") or {}),
+                            **(fresh.get("status") or {}),
+                        },
+                    }
                     if d.get("id") == vehicle_id
                     else d
                     for d in shown.get("devices") or []
@@ -1098,10 +1114,26 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
     # ── DataUpdateCoordinator hook ─────────────────────────────────────────────
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch a fresh snapshot, keeping the last one through a rate limit."""
+        """Fetch a fresh snapshot, keeping the last one through a rate limit.
+
+        A poll overtaken by a choice (see _async_fetch) that then fails keeps
+        what's shown too: the choice has shown its car already, and the
+        refresh that follows it says whether that worked. The failure is about
+        the car before, so it mustn't make the entities unavailable. If that
+        refresh has failed already, the failure stands, rate limit or not. A
+        failed hand-over is followed by no such refresh, so a poll it overtook
+        is judged as any other.
+        """
+        choice = self._choice
         try:
             data = await self._async_fetch()
         except UpdateFailed as err:
+            if self._choice is not choice:
+                if not self.last_update_success:
+                    raise
+                if self._choice is self._refreshed_choice and self.data is not None:
+                    _LOGGER.debug("Poll overtaken by a vehicle choice failed: %s", err)
+                    return self.data
             return self._ride_out(err, (RATE_LIMIT_ERROR,), self._scan_interval)
         self._note_good_poll()
         return data
@@ -1165,7 +1197,12 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             # this answer is from before (the car before, or this car's smart
             # charging before it was handed over), so keep what's shown and
             # the ID stored with it. The refresh that follows a choice fetches
-            # it afresh.
+            # it afresh. If that refresh has failed already, this answer
+            # mustn't mark the entities available again.
+            if not self.last_update_success:
+                raise UpdateFailed(
+                    "Answer from before a vehicle choice, whose refresh failed"
+                )
             return self.data
         if chosen and _ev_device(data) and ev_id != chosen:
             # E.ON lists cars but not the chosen one: back to Automatic for good,
