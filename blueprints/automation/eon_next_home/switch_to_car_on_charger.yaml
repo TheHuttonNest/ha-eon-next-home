@@ -1,0 +1,69 @@
+blueprint:
+  name: E.ON Next - switch smart charging to the car on the charger
+  description: >-
+    For two (or more) cars sharing one charger, all registered with E.ON Next
+    smart charging, on an account where E.ON doesn't move to the plugged-in car
+    by itself (usually it does, and Vehicle Choice on Automatic follows it).
+    E.ON plans charging for one car at a time. When this car is plugged in,
+    this sets **Vehicle Choice** to it, which suspends E.ON smart charging on
+    the other cars and resumes it on this one.
+
+
+    Create one automation from this blueprint for each car. The trigger is
+    anything in Home Assistant that tells you this car is on the charger: a
+    "charging cable connected" or "plugged in" binary sensor from the car's own
+    integration is the usual one.
+
+
+    E.ON only starts planning once it sees the car draw power. If a plan
+    doesn't appear within a few minutes of the switch, start charging briefly
+    from the charger or the car, then pause it again.
+  domain: automation
+  source_url: https://github.com/callumeveratt/ha-eon-next-home/blob/master/blueprints/automation/eon_next_home/switch_to_car_on_charger.yaml
+  input:
+    plugged_in:
+      name: Car plugged in
+      description: >-
+        A binary sensor that turns on when this car is plugged in to the
+        shared charger (for example its charging cable sensor).
+      selector:
+        entity:
+          filter:
+            - domain: binary_sensor
+    car:
+      name: Car
+      description: >-
+        This car's name exactly as it appears in the Vehicle Choice list (for
+        example "Tesla Model 3").
+      selector:
+        text:
+    vehicle_choice:
+      name: Vehicle Choice
+      description: The E.ON Next Vehicle Choice select.
+      selector:
+        entity:
+          filter:
+            - integration: eon_next_home
+              domain: select
+
+mode: queued
+max: 3
+
+triggers:
+  # From off only: a sensor coming back from unavailable or unknown (a restart,
+  # the car's integration reconnecting) isn't a plug-in, and mustn't hand over
+  - trigger: state
+    entity_id: !input plugged_in
+    from: "off"
+    to: "on"
+
+actions:
+  # No conditions: what Home Assistant holds can be out of date (smart
+  # charging suspended in the E.ON app since the last poll). Choosing reads
+  # E.ON afresh and sends only what needs changing, so it's safe every time.
+  - alias: Choose this car (suspends the others, resumes this one)
+    action: select.select_option
+    target:
+      entity_id: !input vehicle_choice
+    data:
+      option: !input car

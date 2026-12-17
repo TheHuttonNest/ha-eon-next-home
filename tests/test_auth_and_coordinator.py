@@ -2337,10 +2337,17 @@ async def test_each_platform_sends_its_changes_one_at_a_time(
         for p in async_get_platforms(hass, DOMAIN)
         if p.config_entry is entry
     }
-    assert limits.keys() == {"binary_sensor", "number", "sensor", "switch", "time"}
+    assert limits.keys() == {
+        "binary_sensor",
+        "number",
+        "select",
+        "sensor",
+        "switch",
+        "time",
+    }
     assert limits["sensor"] is None
     assert limits["binary_sensor"] is None
-    for domain in ("number", "switch", "time"):
+    for domain in ("number", "select", "switch", "time"):
         # One slot: a second action waits for the first to finish
         assert limits[domain] is not None
         assert limits[domain]._value == 1
