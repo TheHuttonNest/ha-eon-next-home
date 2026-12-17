@@ -61,6 +61,47 @@ def smart_control():
 
 
 REAL_SEND = coord_mod.EonNextEVCoordinator._send_smart_control
+REAL_FLEET = coord_mod.EonNextEVCoordinator._async_fleet
+
+
+@pytest.fixture(autouse=True)
+def fleet_plans():
+    """#81 also reads each other car's own plan in a poll (_async_fleet).
+
+    These tests count and check the queries for the car followed, so that
+    extra read is stood in for here; test_each_car_keeps_its_own_plan below
+    runs the real one alongside Vehicle Choice.
+    """
+    with patch.object(
+        coord_mod.EonNextEVCoordinator,
+        "_async_fleet",
+        AsyncMock(return_value=[]),
+    ) as fleet:
+        yield fleet
+
+
+async def test_each_car_keeps_its_own_plan(make_coord) -> None:
+    # The Tesla is pinned and E.ON lists the Skoda first: the poll's own
+    # dispatches are fetched for the Tesla, and the Skoda's are read for it
+    coord = make_coord(
+        data={**BASE_DATA, "token_expiry": 2**40, CONF_VEHICLE_ID: "T-3df0"}
+    )
+    skoda_plan = [{"start": "s", "end": "e", "type": "SMART"}]
+
+    async def answer(query, variables):
+        if query == QUERY_DISPATCHES:
+            plan = DISPATCHES[:1] if variables["deviceId"] == "T-3df0" else skoda_plan
+            return {"flexPlannedDispatches": plan}
+        return {"devices": [SKODA, TESLA], "flexPlannedDispatches": skoda_plan}
+
+    with (
+        patch.object(coord_mod.EonNextEVCoordinator, "_async_fleet", REAL_FLEET),
+        patch.object(coord, "async_graphql_query", AsyncMock(side_effect=answer)),
+    ):
+        out = await coord._async_update_data()
+    plans = {c["id"]: c["plan"] for c in out["ev_fleet"]}
+    assert out["flexPlannedDispatches"] == DISPATCHES[:1]
+    assert plans == {"T-3df0": DISPATCHES[:1], "S-409a": skoda_plan}
 
 
 def _sent(send):
