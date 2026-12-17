@@ -58,7 +58,8 @@ class _KrakenCars(FakeKraken):
             return {}
         return await super().query(_self, query, variables)
 
-    async def mutate(self, _self, mutation, variables):
+    async def mutate(self, mutation, variables):
+        """Patched in as a bound method, so it gets no coordinator argument."""
         assert mutation == MUTATION_SET_DEVICE_PREFS
         data = variables["input"]
         for car in self.cars:

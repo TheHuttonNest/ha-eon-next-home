@@ -79,7 +79,12 @@ def test_a_reading_that_is_not_a_number_is_unknown() -> None:
 
 async def test_setup_creates_it(hass: HomeAssistant) -> None:
     ev = SimpleNamespace(
-        has_ev=True, data=FULL, account_number="A-1", device_info=DEVICE
+        has_ev=True,
+        data=FULL,
+        account_number="A-1",
+        device_info=DEVICE,
+        # The platform listens for cars added to the account later
+        async_add_listener=lambda _update: lambda: None,
     )
     data = SimpleNamespace(
         ev=ev,
@@ -92,7 +97,11 @@ async def test_setup_creates_it(hass: HomeAssistant) -> None:
     )
     added = []
     await s.async_setup_entry(
-        hass, SimpleNamespace(entry_id="E1", runtime_data=data), added.extend
+        hass,
+        SimpleNamespace(
+            entry_id="E1", runtime_data=data, async_on_unload=lambda _unsub: None
+        ),
+        added.extend,
     )
     ids = [e.unique_id for e in added]
     assert ids.count("A-1_battery_level") == 1

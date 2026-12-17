@@ -304,7 +304,11 @@ async def test_created_with_a_car_and_an_electricity_tariff(
     data = _setup_data(tariff, has_ev)
     added = []
     await sn.async_setup_entry(
-        hass, SimpleNamespace(entry_id="E1", runtime_data=data), added.extend
+        hass,
+        SimpleNamespace(
+            entry_id="E1", runtime_data=data, async_on_unload=lambda _unsub: None
+        ),
+        added.extend,
     )
     found = [e for e in added if isinstance(e, sn.EonNextPlannedCostSensor)]
     assert len(found) == int(created)
