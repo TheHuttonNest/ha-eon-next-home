@@ -2,9 +2,11 @@ blueprint:
   name: E.ON Next - switch smart charging to the car on the charger
   description: >-
     For two (or more) cars sharing one charger, all registered with E.ON Next
-    smart charging. E.ON plans charging for one car at a time. When this car is
-    plugged in, this sets **Vehicle Choice** to it, which suspends E.ON smart
-    charging on the other cars and resumes it on this one.
+    smart charging, on an account where E.ON doesn't move to the plugged-in car
+    by itself (usually it does, and Vehicle Choice on Automatic follows it).
+    E.ON plans charging for one car at a time. When this car is plugged in,
+    this sets **Vehicle Choice** to it, which suspends E.ON smart charging on
+    the other cars and resumes it on this one.
 
 
     Create one automation from this blueprint for each car. The trigger is
@@ -48,8 +50,11 @@ mode: queued
 max: 3
 
 triggers:
+  # From off only: a sensor coming back from unavailable or unknown (a restart,
+  # the car's integration reconnecting) isn't a plug-in, and mustn't hand over
   - trigger: state
     entity_id: !input plugged_in
+    from: "off"
     to: "on"
 
 actions:

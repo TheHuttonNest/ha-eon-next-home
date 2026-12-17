@@ -1,8 +1,8 @@
 """Select entity for E.ON Next EV Smart Charging (which car the entities follow).
 
 E.ON can have more than one car registered for smart charging on an account.
-The integration's EV entities follow one of them: by default the first car E.ON
-lists, which can change without warning. This select makes that choice explicit.
+The integration's EV entities follow one of them. Automatic, the default,
+follows the car E.ON can smart charge now; choosing a car pins it instead.
 """
 
 from __future__ import annotations
@@ -23,6 +23,9 @@ from .energy import EonNextConfigEntry, offer
 # Changes from this platform are sent to E.ON one at a time
 PARALLEL_UPDATES = 1
 
+# The option that follows the car E.ON can smart charge now, rather than one car
+AUTOMATIC = "Automatic"
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -40,8 +43,9 @@ async def async_setup_entry(
 def vehicle_options(vehicles: list[dict[str, Any]]) -> dict[str, str]:
     """Option label -> device ID, one per car.
 
-    A car is labelled with its name. Cars with the same name (or none) are told
-    apart by the end of their device ID. Any label that still matches another
+    A car is labelled with its name. Cars with the same name (or none), or
+    a car named like the Automatic option, are told apart by the end of
+    their device ID. Any label that still matches another
     (two IDs that end alike, or another car actually called "Tesla (1234)") gets
     the whole ID instead, and failing that its place among the IDs in order.
     Labels depend only on the cars, not the order E.ON lists them in.
@@ -49,7 +53,9 @@ def vehicle_options(vehicles: list[dict[str, Any]]) -> dict[str, str]:
     names = [v.get("name") or "Vehicle" for v in vehicles]
     ids = [str(v.get("id")) for v in vehicles]
     labels = [
-        name if names.count(name) == 1 else f"{name} ({vehicle_id[-4:]})"
+        name
+        if names.count(name) == 1 and name != AUTOMATIC
+        else f"{name} ({vehicle_id[-4:]})"
         for name, vehicle_id in zip(names, ids, strict=True)
     ]
     labels = [
@@ -89,17 +95,30 @@ class EonNextEVVehicleSelect(CoordinatorEntity[EonNextEVCoordinator], SelectEnti
         return vehicle_options(self.coordinator.ev_vehicles)
 
     @property
+    def _chosen(self) -> bool:
+        """A car is pinned, and E.ON still lists it (else it's Automatic)."""
+        chosen = self.coordinator.chosen_vehicle_id
+        return chosen is not None and chosen in self._options.values()
+
+    @property
     def options(self) -> list[str]:
-        """The account's cars, ordered by device ID.
+        """Automatic, then the account's cars ordered by device ID.
 
         The coordinator lists the car in use first, so its order changes with
         every choice; a fixed order keeps select_next and select_first working.
         """
-        return [label for label, _ in sorted(self._options.items(), key=_by_id)]
+        cars = [label for label, _ in sorted(self._options.items(), key=_by_id)]
+        return [AUTOMATIC, *cars] if cars else []
 
     @property
     def current_option(self) -> str | None:
-        """The car the EV entities follow now (None with no car)."""
+        """The car pinned, else Automatic (None with no car)."""
+        if not self._options:
+            return None
+        return self._following if self._chosen else AUTOMATIC
+
+    @property
+    def _following(self) -> str | None:
         in_use = self.coordinator.ev_device_id
         return next(
             (label for label, vid in self._options.items() if vid == in_use), None
@@ -107,15 +126,18 @@ class EonNextEVVehicleSelect(CoordinatorEntity[EonNextEVCoordinator], SelectEnti
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        """Each car's device ID, and whether a car was chosen here."""
+        """Each car's device ID, the car followed now, and whether it's pinned."""
         return {
             "vehicle_ids": self._options,
-            "chosen": self.coordinator.chosen_vehicle_id is not None
-            and self.coordinator.chosen_vehicle_id == self.coordinator.ev_device_id,
+            "following": self._following,
+            "chosen": self._chosen,
         }
 
     async def async_select_option(self, option: str) -> None:
-        """Follow this car from now on."""
+        """Follow this car from now on, or the car E.ON can smart charge."""
+        if option == AUTOMATIC:
+            await self.coordinator.async_follow_automatically()
+            return
         vehicle_id = self._options.get(option)
         if vehicle_id is None:
             raise ServiceValidationError(f"No car called {option!r}; nothing changed")

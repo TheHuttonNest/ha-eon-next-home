@@ -163,10 +163,18 @@ class EonNextChargingHistoryCoordinator(
                 self.async_update_listeners()
             self.hass.async_create_task(self.async_request_refresh())
 
+    def _meant(self) -> str | None:
+        """The car whose sessions to show: the one shown, else one pinned.
+
+        With no car shown (E.ON briefly listed none) a pinned car is still the
+        one meant, so another car's sessions are never shown in its place.
+        """
+        return self._ev.ev_device_id or self._ev.chosen_vehicle_id
+
     async def _async_update_data(self) -> dict[str, Any]:
         # The sessions shown are the car the EV entities show, whatever order
         # E.ON lists the cars in this time
-        car = self._ev.ev_device_id
+        car = self._meant()
         try:
             data = await self._ev.async_graphql_query(
                 QUERY_CHARGING_HISTORY, {"accountNumber": self._ev.account_number}
@@ -180,13 +188,19 @@ class EonNextChargingHistoryCoordinator(
                 timedelta(minutes=HISTORY_SCAN_INTERVAL),
             )
         self._note_good_poll()
-        if self._ev.ev_device_id != car:
+        if self._meant() != car:
             # The car changed while this was out: follow_car has dropped the
             # old car's sessions and asked again, so don't put them back
             return self.data
         devices = data.get("devices") or []
-        if car and not any(d.get("id") == car for d in devices):
-            # E.ON didn't list the car shown: no sessions rather than another's
+        cars = [d for d in devices if d.get("deviceType") == "ELECTRIC_VEHICLES"]
+        if (car and not any(d.get("id") == car for d in devices)) or (
+            not car and len(cars) > 1
+        ):
+            # E.ON didn't list the car shown, or no car is shown (E.ON briefly
+            # had none) and there are several to guess from: no sessions
+            # rather than another car's. follow_car fetches again once a car
+            # is shown. With one car it's that car, as before
             data = {**data, "devices": []}
         data = _chosen_first(data, car)
         return {

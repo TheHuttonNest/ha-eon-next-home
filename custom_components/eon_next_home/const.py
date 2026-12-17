@@ -317,7 +317,7 @@ query GetDevicePreferences($accountNumber: String!) {
     id
     name
     deviceType
-    status { isSuspended }
+    status { isSuspended currentState }
     preferences { schedules { dayOfWeek time max } }
   }
 }
@@ -363,6 +363,11 @@ PLAN_CHECKS = PLAN_WAIT_MINUTES * 60 // PLAN_CHECK_SECONDS
 SMART_CONTROL_READY_STATES = frozenset(
     {"SMART_CONTROL_CAPABLE", "SMART_CONTROL_IN_PROGRESS", "BOOSTING"}
 )
+
+# SmartFlexDeviceState values in which E.ON is managing the car's charging now:
+# the car it is smart charging, which the Automatic vehicle choice follows.
+# SMART_CONTROL_CAPABLE isn't one: it says the car can be controlled, not that it is.
+SMART_CONTROL_MANAGED_STATES = frozenset({"SMART_CONTROL_IN_PROGRESS", "BOOSTING"})
 
 # SmartFlexDeviceState values meaning E.ON can no longer control the vehicle until
 # the user reconnects it (re-authorises it with the car maker) in the E.ON Next app
