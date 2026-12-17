@@ -482,6 +482,7 @@ async def test_setup_creates_the_ev_sensors_with_the_ev_coordinator(
         ev=ev,
         tariffs=SimpleNamespace(data={}),
         consumption=SimpleNamespace(fuels=[]),
+        offered=set(),
         meter_info=None,
         account=None,
     )

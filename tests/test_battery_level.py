@@ -86,6 +86,7 @@ async def test_setup_creates_it(hass: HomeAssistant) -> None:
         history=None,
         tariffs=SimpleNamespace(data={}),
         consumption=SimpleNamespace(fuels=[]),
+        offered=set(),
         account=None,
         meter_info=None,
     )

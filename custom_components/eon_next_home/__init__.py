@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import (
     HomeAssistant,
@@ -18,6 +18,8 @@ from homeassistant.core import (
 )
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import UpdateFailed
@@ -345,6 +347,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: EonNextConfigEntry) -> b
 async def async_unload_entry(hass: HomeAssistant, entry: EonNextConfigEntry) -> bool:
     """Unload a config entry."""
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: EonNextConfigEntry, device: dr.DeviceEntry
+) -> bool:
+    """Let the user delete a device only once none of our entities use it.
+
+    A device is left behind when, say, the account stops taking gas: its
+    entities stay in the registry but are no longer offered, so a device with
+    none of the current entities on it is safe to delete. Disabled entities
+    count, as they are still offered. While the entry isn't loaded we can't
+    tell which are current, so nothing can be deleted then.
+    """
+    if entry.state is not ConfigEntryState.LOADED:
+        return False
+    offered = entry.runtime_data.offered
+    registered = er.async_entries_for_device(
+        er.async_get(hass), device.id, include_disabled_entities=True
+    )
+    return not any(
+        e.unique_id in offered
+        for e in registered
+        if e.config_entry_id == entry.entry_id
+    )
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: EonNextConfigEntry) -> None:

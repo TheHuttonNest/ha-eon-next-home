@@ -1,8 +1,9 @@
 """Tests for writing one car's preferences on an account with several cars.
 
-async_set_device_preferences writes to the car it's given by device ID, never
-to whichever car E.ON lists first, sends back any value that isn't being
-changed as E.ON holds it now, and reads the preferences back to confirm.
+async_set_device_preferences takes the same path as the original controls
+(async_set_charge_preferences): read fresh, written, read back and confirmed,
+preferences_changed fired. Only the car differs: the one given by device ID,
+never whichever car E.ON lists first.
 """
 
 from __future__ import annotations
@@ -14,7 +15,10 @@ from homeassistant.exceptions import HomeAssistantError
 from test_auth_and_coordinator import _ev, make_coord  # noqa: F401
 
 from custom_components.eon_next_home import coordinator as coord_mod
-from custom_components.eon_next_home.const import MUTATION_SET_DEVICE_PREFS
+from custom_components.eon_next_home.const import (
+    EVENT_PREFERENCES_CHANGED,
+    MUTATION_SET_DEVICE_PREFS,
+)
 
 DAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
 
@@ -51,14 +55,18 @@ def _writes(mutate):
     return out
 
 
-async def _set(coord, answers, **kwargs):
+async def _no_sleep(_seconds):
+    return None
+
+
+async def _set(coord, answers, car="CAR2", **kwargs):
     with (
         patch.object(coord, "async_graphql_query", AsyncMock(side_effect=answers)),
         patch.object(coord, "async_graphql_mutation", AsyncMock()) as mutate,
-        patch.object(coord, "async_request_refresh", AsyncMock()) as refresh,
+        patch.object(coord_mod.asyncio, "sleep", _no_sleep),
     ):
-        await coord.async_set_device_preferences("CAR2", **kwargs)
-    refresh.assert_awaited_once()
+        held = await coord.async_set_device_preferences(car, **kwargs)
+    assert held["vehicle_id"] == car
     return mutate
 
 
@@ -131,24 +139,30 @@ async def test_nothing_is_written_when_eon_no_longer_lists_the_car(
 
 async def test_a_write_eon_did_not_keep_is_an_error(make_coord) -> None:
     coord = _coord(make_coord)
+    wrong = _two_cars(second=_week("08:00:00", 80.0))
     with (
         patch.object(
             coord,
             "async_graphql_query",
+            # Read before, then read back twice (once more after a short wait)
             AsyncMock(
-                side_effect=[
-                    _two_cars(second=_week("04:00:00", 100.0)),
-                    _two_cars(second=_week("08:00:00", 80.0)),
-                ]
+                side_effect=[_two_cars(second=_week("04:00:00", 100.0)), wrong, wrong]
             ),
         ),
         patch.object(coord, "async_graphql_mutation", AsyncMock()),
-        patch.object(coord, "async_request_refresh", AsyncMock()) as refresh,
-        pytest.raises(HomeAssistantError, match="didn't keep 90% by 04:00"),
+        patch.object(coord_mod.asyncio, "sleep", _no_sleep),
+        pytest.raises(
+            HomeAssistantError, match="accepted 90% by 04:00 but still shows 80%"
+        ),
     ):
         await coord.async_set_device_preferences("CAR2", target_soc=90)
-    refresh.assert_not_awaited()
     assert coord._prefs_writing == 0
+    # What E.ON holds is shown, on the car written to
+    car2 = coord_mod._device_by_id(coord.data, "CAR2")
+    assert (
+        coord_mod.describe_preferences(coord_mod._schedules_of(car2))["target_charge"]
+        == 80
+    )
 
 
 async def test_the_read_back_must_still_list_the_car(make_coord) -> None:
@@ -165,6 +179,50 @@ async def test_the_read_back_must_still_list_the_car(make_coord) -> None:
             ),
         ),
         patch.object(coord, "async_graphql_mutation", AsyncMock()),
-        pytest.raises(HomeAssistantError, match="didn't keep"),
+        pytest.raises(HomeAssistantError, match="couldn't be confirmed$"),
     ):
         await coord.async_set_device_preferences("CAR2", target_soc=90)
+
+
+async def test_writing_the_first_car_is_not_reported_as_an_outside_change(
+    hass, make_coord
+) -> None:
+    """The per-car control of the car E.ON lists first takes the original path."""
+    coord = _coord(make_coord)
+    seen = []
+    hass.bus.async_listen(EVENT_PREFERENCES_CHANGED, seen.append)
+    await _set(
+        coord,
+        [_two_cars(first=_week()), _two_cars(first=_week("04:00:00", 80.0))],
+        car="CAR1",
+        target_soc=80,
+    )
+    await hass.async_block_till_done()
+    assert [e.data["changed_by"] for e in seen] == ["home_assistant"]
+    assert seen[0].data["device_id"] == "CAR1"
+    # What's shown is what was written, so the next poll sees no change
+    first = coord_mod._ev_device(coord.data)
+    assert (
+        coord_mod.describe_preferences(coord_mod._schedules_of(first))["target_charge"]
+        == 80
+    )
+    coord._note_outside_change(
+        coord.data, _two_cars(first=_week("04:00:00", 80.0), second=_week())
+    )
+    await hass.async_block_till_done()
+    assert len(seen) == 1
+
+
+async def test_writing_another_car_fires_its_own_event(hass, make_coord) -> None:
+    coord = _coord(make_coord)
+    seen = []
+    hass.bus.async_listen(EVENT_PREFERENCES_CHANGED, seen.append)
+    await _set(
+        coord,
+        [_two_cars(second=_week()), _two_cars(second=_week("06:00:00", 100.0))],
+        ready_by="06:00",
+    )
+    await hass.async_block_till_done()
+    assert [(e.data["device_id"], e.data["ready_by"]) for e in seen] == [
+        ("CAR2", "06:00")
+    ]

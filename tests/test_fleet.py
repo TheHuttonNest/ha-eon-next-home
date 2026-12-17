@@ -16,15 +16,19 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from test_auth_and_coordinator import _ev, make_coord  # noqa: F401
 
-from custom_components.eon_next_home.const import QUERY_DISPATCHES
-from custom_components.eon_next_home.fleet import (
+from custom_components.eon_next_home.const import (
     MUTATION_BOOST_CHARGE,
     MUTATION_SMART_CONTROL,
+    QUERY_DISPATCHES,
+)
+from custom_components.eon_next_home.coordinator import fleet_cars
+from custom_components.eon_next_home.fleet import (
     FleetBoostCharge,
     FleetReadyBy,
     FleetSmartCharging,
     FleetTargetCharge,
-    fleet_entities,
+    car_label,
+    fleet_device_info,
 )
 from custom_components.eon_next_home.history import (
     EonNextChargingHistoryCoordinator,
@@ -49,7 +53,7 @@ def _slot(start, end, kind="SMART", kwh="5.0"):
 
 
 def _car(car_id, state="SMART_CONTROL_CAPABLE", soc="50.00", plan=None, **extra):
-    """An ev_fleet entry: a devices() EV plus its own plan."""
+    """A devices() EV, with the plan _coord_with_fleet puts in ev_fleet."""
     device = _ev(car_id, schedules=extra.pop("schedules", _week()), **extra)
     device["status"] = {
         **device["status"],
@@ -61,8 +65,16 @@ def _car(car_id, state="SMART_CONTROL_CAPABLE", soc="50.00", plan=None, **extra)
 
 def _coord_with_fleet(make_coord, *cars):
     coord = make_coord()
-    coord.data = {"devices": list(cars), "ev_fleet": list(cars)}
+    coord.data = _data(*cars)
     return coord
+
+
+def _data(*cars):
+    """Coordinator data: the cars in devices, only their plans in ev_fleet."""
+    return {
+        "devices": [{k: v for k, v in c.items() if k != "plan"} for c in cars],
+        "ev_fleet": [{"id": c["id"], "plan": c["plan"]} for c in cars],
+    }
 
 
 # ── Coordinator: a plan for every car ───────────────────────────────────────
@@ -84,9 +96,28 @@ async def test_each_other_car_gets_its_own_plan(make_coord) -> None:
         fleet = await coord._async_fleet(data, "DEV1")
     # Only the car not already followed needs a query, and meters are skipped
     query.assert_awaited_once_with(QUERY_DISPATCHES, {"deviceId": "CAR2"})
-    assert [c["id"] for c in fleet] == ["DEV1", "CAR2"]
-    assert fleet[0]["plan"] == ["followed-plan"]
-    assert fleet[1]["plan"] == other_plan
+    # Only the plan is kept per car: everything else is read from devices
+    assert fleet == [
+        {"id": "DEV1", "plan": ["followed-plan"]},
+        {"id": "CAR2", "plan": other_plan},
+    ]
+
+
+def test_fleet_cars_joins_each_car_with_its_own_plan() -> None:
+    plan = [_slot("2026-12-16T00:00:00+00:00", "2026-12-16T04:00:00+00:00")]
+    data = {
+        "devices": [
+            _ev("DEV1"),
+            {"id": "METER", "deviceType": "ELECTRICITY_METERS"},
+            _ev("CAR2"),
+        ],
+        "ev_fleet": [{"id": "CAR2", "plan": plan}],
+    }
+    cars = fleet_cars(data)
+    assert [(c["id"], c["plan"]) for c in cars] == [("DEV1", []), ("CAR2", plan)]
+    # Preferences come from devices, the one copy of them
+    assert cars[1]["name"] == "My EV"
+    assert fleet_cars(None) == []
 
 
 async def test_a_failed_plan_read_keeps_that_cars_last_plan(make_coord) -> None:
@@ -168,7 +199,7 @@ async def test_session_sensor_shows_its_own_cars_latest_charge(
             {"id": "DEV1", "sessions": [{"start": "c", "energy_kwh": 33.82}]},
         ]
     }
-    sensor = EonNextFleetSessionSensor(history, ev, {"id": "CAR2"})
+    sensor = EonNextFleetSessionSensor(history, ev, {"id": "CAR2"}, [])
     # A session that added nothing doesn't hide the last real charge
     assert sensor.native_value == 0.38
     attrs = sensor.extra_state_attributes
@@ -176,7 +207,7 @@ async def test_session_sensor_shows_its_own_cars_latest_charge(
     assert attrs["soc_final"] == 86.0
     assert len(attrs["recent_sessions"]) == 2
 
-    nothing = EonNextFleetSessionSensor(history, ev, {"id": "CAR9"})
+    nothing = EonNextFleetSessionSensor(history, ev, {"id": "CAR9"}, [])
     assert nothing.native_value is None
     assert nothing.extra_state_attributes["recent_sessions"] == []
 
@@ -191,12 +222,12 @@ async def test_battery_and_status_come_from_the_right_car(make_coord) -> None:
         _car("CAR2", "SMART_CONTROL_NOT_AVAILABLE", soc="86.00"),
     )
     car2 = {"id": "CAR2"}
-    assert EonNextFleetSensor(coord, car2, "battery_level").native_value == 86.0
+    assert EonNextFleetSensor(coord, car2, [], "battery_level").native_value == 86.0
     assert (
-        EonNextFleetSensor(coord, car2, "smart_charge").native_value
+        EonNextFleetSensor(coord, car2, [], "smart_charge").native_value
         == "smart_control_not_available"
     )
-    battery = EonNextFleetSensor(coord, car2, "battery_level")
+    battery = EonNextFleetSensor(coord, car2, [], "battery_level")
     assert battery.extra_state_attributes == {"reading_at": "2026-12-16T00:50:00+00:00"}
 
 
@@ -206,20 +237,24 @@ async def test_window_and_plan_attributes_use_only_slots_still_to_come(
     plan = [
         _slot("2026-12-15T22:00:00+00:00", "2026-12-15T22:30:00+00:00", kwh="0.8"),
         _slot("2026-12-16T02:00:00+00:00", "2026-12-16T04:00:00+00:00", kwh="6.5"),
-        _slot("2026-12-16T00:30:00+00:00", "2026-12-16T01:30:00+00:00", kwh="3.5"),
+        # E.ON sends energy as a negative number: shown as the kWh added
+        _slot("2026-12-16T00:30:00+00:00", "2026-12-16T01:30:00+00:00", kwh="-3.5"),
     ]
     coord = _coord_with_fleet(make_coord, _car("DEV1"), _car("CAR2", plan=plan))
     car2 = {"id": "CAR2"}
     with patch(UTCNOW, return_value=NOW):
-        start = EonNextFleetSensor(coord, car2, "window_start").native_value
-        end = EonNextFleetSensor(coord, car2, "window_end").native_value
-        attrs = EonNextFleetSensor(coord, car2, "smart_charge").extra_state_attributes
+        start = EonNextFleetSensor(coord, car2, [], "window_start").native_value
+        end = EonNextFleetSensor(coord, car2, [], "window_end").native_value
+        attrs = EonNextFleetSensor(
+            coord, car2, [], "smart_charge"
+        ).extra_state_attributes
     assert start == datetime(2026, 12, 16, 0, 30, tzinfo=UTC)
     assert end == datetime(2026, 12, 16, 4, 0, tzinfo=UTC)
     assert attrs["vehicle_id"] == "CAR2"
     assert attrs["followed_by_integration"] is False
     assert attrs["slot_active"] is True
     assert attrs["planned_kwh"] == 10.0
+    assert [s["energy_kwh"] for s in attrs["slots"]] == [3.5, 6.5]
     assert [s["start"] for s in attrs["slots"]] == [
         "2026-12-16T00:30:00+00:00",
         "2026-12-16T02:00:00+00:00",
@@ -229,35 +264,43 @@ async def test_window_and_plan_attributes_use_only_slots_still_to_come(
 async def test_no_plan_means_no_window(make_coord) -> None:
     coord = _coord_with_fleet(make_coord, _car("DEV1"))
     with patch(UTCNOW, return_value=NOW):
-        sensor = EonNextFleetSensor(coord, {"id": "DEV1"}, "window_start")
+        sensor = EonNextFleetSensor(coord, {"id": "DEV1"}, [], "window_start")
         assert sensor.native_value is None
         attrs = EonNextFleetSensor(
-            coord, {"id": "DEV1"}, "smart_charge"
+            coord, {"id": "DEV1"}, [], "smart_charge"
         ).extra_state_attributes
     assert attrs["planned_kwh"] is None
     assert attrs["slots"] == []
     assert (
-        EonNextFleetSensor(coord, {"id": "DEV1"}, "window_end").extra_state_attributes
+        EonNextFleetSensor(
+            coord, {"id": "DEV1"}, [], "window_end"
+        ).extra_state_attributes
         is None
     )
 
 
 async def test_a_car_eon_no_longer_lists_is_unavailable(make_coord) -> None:
     coord = _coord_with_fleet(make_coord, _car("DEV1"))
-    gone = EonNextFleetSensor(coord, {"id": "CAR2"}, "battery_level")
+    gone = EonNextFleetSensor(coord, {"id": "CAR2"}, [], "battery_level")
     assert gone.available is False
     assert gone.native_value is None
     assert gone.extra_state_attributes is None
 
 
 @pytest.mark.parametrize(
-    ("cars", "expected"),
+    "case",
     [
-        ([], None),
-        ([_car("DEV1"), _car("CAR2")], "none"),
+        ([], None, None, set()),
+        ([_car("DEV1"), _car("CAR2")], "none", None, {"EV 1", "EV 2"}),
         (
-            [_car("DEV1"), _car("CAR2", "SMART_CONTROL_IN_PROGRESS", make="CUPRA")],
+            # E.ON managing a car with no slot running isn't charging it now
+            [
+                _car("DEV1", make="Skoda"),
+                _car("CAR2", "SMART_CONTROL_IN_PROGRESS", make="CUPRA"),
+            ],
+            "none",
             "CUPRA",
+            {"Skoda", "CUPRA"},
         ),
         (
             [
@@ -270,32 +313,51 @@ async def test_a_car_eon_no_longer_lists_is_unavailable(make_coord) -> None:
                     ],
                 ),
             ],
-            # A car charging in a slot right now wins over one only managed
             "CUPRA",
+            "Skoda",
+            {"Skoda", "CUPRA"},
         ),
     ],
 )
-async def test_car_charging_now(make_coord, cars, expected) -> None:
+async def test_car_charging_now(make_coord, case) -> None:
+    cars, expected, managed, labels = case
     coord = make_coord()
-    coord.data = {"devices": cars, "ev_fleet": cars}
+    coord.data = _data(*cars)
     sensor = EonNextChargingNowSensor(coord)
     with patch(UTCNOW, return_value=NOW):
         assert sensor.native_value == expected
-        assert set(sensor.extra_state_attributes["cars"]) == {
-            " ".join(x for x in (c.get("make"), c.get("model")) if x) or "EV"
-            for c in cars
-        }
+        attrs = sensor.extra_state_attributes
+    assert attrs["managed_by_eon"] == managed
+    assert set(attrs["cars"]) == labels
 
 
 # ── Controls per car ────────────────────────────────────────────────────────
 
 
-async def test_each_platform_gets_one_control_per_car(make_coord) -> None:
-    coord = _coord_with_fleet(make_coord, _car("DEV1"), _car("CAR2"))
-    assert len(fleet_entities("number", coord)) == 2
-    assert len(fleet_entities("time", coord)) == 2
-    assert len(fleet_entities("switch", coord)) == 4
-    assert fleet_entities("sensor", coord) == []
+def test_cars_of_the_same_make_and_model_are_numbered() -> None:
+    a = {"id": "A", "make": "Skoda", "model": "Enyaq"}
+    b = {"id": "B", "make": "Skoda", "model": "Enyaq"}
+    c = {"id": "C", "make": "CUPRA", "model": "Raval"}
+    cars = [a, c, b]
+    assert [car_label(x, cars) for x in cars] == [
+        "Skoda Enyaq 1",
+        "CUPRA Raval",
+        "Skoda Enyaq 2",
+    ]
+    assert car_label({"id": "X"}, [{"id": "X"}]) == "EV"
+
+
+def test_every_entity_on_a_car_names_its_device() -> None:
+    car = {"id": "CAR2", "make": "CUPRA", "model": "Raval"}
+    info = fleet_device_info("A-1", car, [car])
+    # The full device, so whichever platform loads first names it
+    assert info == {
+        "identifiers": {("eon_next_home", "A-1_fleet_CAR2")},
+        "name": "E.ON CUPRA Raval",
+        "manufacturer": "CUPRA",
+        "model": "Raval",
+    }
+    assert fleet_device_info("A-1", {"id": "X"}, [])["manufacturer"] == "E.ON Next"
 
 
 async def test_target_and_ready_by_read_and_write_their_own_car(make_coord) -> None:
@@ -304,8 +366,8 @@ async def test_target_and_ready_by_read_and_write_their_own_car(make_coord) -> N
         _car("DEV1", schedules=_week("08:00:00", 80.0)),
         _car("CAR2", schedules=_week("04:15:00", 90.0)),
     )
-    target = FleetTargetCharge(coord, {"id": "CAR2"})
-    ready = FleetReadyBy(coord, {"id": "CAR2"})
+    target = FleetTargetCharge(coord, {"id": "CAR2"}, [])
+    ready = FleetReadyBy(coord, {"id": "CAR2"}, [])
     assert target.native_value == 90
     assert ready.native_value == time(4, 15)
     with patch.object(coord, "async_set_device_preferences", AsyncMock()) as write:
@@ -318,9 +380,9 @@ async def test_target_and_ready_by_read_and_write_their_own_car(make_coord) -> N
 
 async def test_ready_by_is_unknown_without_preferences(make_coord) -> None:
     coord = _coord_with_fleet(make_coord, _car("CAR2", schedules=None))
-    assert FleetReadyBy(coord, {"id": "CAR2"}).native_value is None
-    assert FleetTargetCharge(coord, {"id": "CAR2"}).native_value is None
-    assert FleetTargetCharge(coord, {"id": "GONE"}).available is False
+    assert FleetReadyBy(coord, {"id": "CAR2"}, []).native_value is None
+    assert FleetTargetCharge(coord, {"id": "CAR2"}, []).native_value is None
+    assert FleetTargetCharge(coord, {"id": "GONE"}, []).available is False
 
 
 @pytest.mark.parametrize(
@@ -347,7 +409,7 @@ async def test_ready_by_is_unknown_without_preferences(make_coord) -> None:
 async def test_switches_send_only_their_own_car(make_coord, case) -> None:
     entity_cls, method, query, action, on = case
     coord = _coord_with_fleet(make_coord, _car("DEV1"), _car("CAR2"))
-    switch = entity_cls(coord, {"id": "CAR2"})
+    switch = entity_cls(coord, {"id": "CAR2"}, [])
     with (
         patch.object(switch, "async_write_ha_state"),
         patch.object(coord, "async_graphql_mutation", AsyncMock()) as mutate,
@@ -363,7 +425,7 @@ async def test_switches_send_only_their_own_car(make_coord, case) -> None:
 
 async def test_a_refused_switch_goes_back_to_eons_state(make_coord) -> None:
     coord = _coord_with_fleet(make_coord, _car("CAR2"))
-    switch = FleetSmartCharging(coord, {"id": "CAR2"})
+    switch = FleetSmartCharging(coord, {"id": "CAR2"}, [])
     with (
         patch.object(switch, "async_write_ha_state"),
         patch.object(
@@ -385,18 +447,18 @@ async def test_switch_states_follow_eon(make_coord) -> None:
     )
     boosting["status"]["isSuspended"] = True
     coord = _coord_with_fleet(make_coord, _car("DEV1"), boosting)
-    assert FleetSmartCharging(coord, {"id": "DEV1"}).is_on is True
-    assert FleetSmartCharging(coord, {"id": "CAR2"}).is_on is False
-    assert FleetBoostCharge(coord, {"id": "DEV1"}).is_on is False
-    assert FleetBoostCharge(coord, {"id": "CAR2"}).is_on is True
-    assert FleetBoostCharge(coord, {"id": "GONE"}).is_on is None
+    assert FleetSmartCharging(coord, {"id": "DEV1"}, []).is_on is True
+    assert FleetSmartCharging(coord, {"id": "CAR2"}, []).is_on is False
+    assert FleetBoostCharge(coord, {"id": "DEV1"}, []).is_on is False
+    assert FleetBoostCharge(coord, {"id": "CAR2"}, []).is_on is True
+    assert FleetBoostCharge(coord, {"id": "GONE"}, []).is_on is None
     del boosting["status"]["isSuspended"]
-    assert FleetSmartCharging(coord, {"id": "CAR2"}).is_on is None
+    assert FleetSmartCharging(coord, {"id": "CAR2"}, []).is_on is None
 
 
 async def test_a_poll_clears_the_shown_switch_state(make_coord) -> None:
     coord = _coord_with_fleet(make_coord, _car("CAR2"))
-    switch = FleetSmartCharging(coord, {"id": "CAR2"})
+    switch = FleetSmartCharging(coord, {"id": "CAR2"}, [])
     switch._optimistic_on = False
     with patch.object(switch, "async_write_ha_state"):
         switch._handle_coordinator_update()

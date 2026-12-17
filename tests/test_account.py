@@ -438,6 +438,7 @@ def _hass_data(account):
         ev=SimpleNamespace(has_ev=False, data=None),
         tariffs=SimpleNamespace(data={}, device_info=DEVICE),
         consumption=SimpleNamespace(fuels=[]),
+        offered=set(),
         meter_info=None,
         history=None,
         account=account,

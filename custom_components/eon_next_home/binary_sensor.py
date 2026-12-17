@@ -37,9 +37,13 @@ from .energy import (
     EonNextConsumptionCoordinator,
     EonNextData,
     EonNextTariffCoordinator,
+    offer,
 )
 from .energy_entity import EonNextCheapRateEntity, EonNextTariffEntity, smart_slots
 from .meter_info import EonNextMeterEntity, EonNextMeterInfoCoordinator, meter_fuels
+
+# The coordinators fetch the data, so entity updates need no limit
+PARALLEL_UPDATES = 0
 
 
 def _smart_control_ready(data: dict[str, Any]) -> bool | None:
@@ -171,7 +175,7 @@ async def async_setup_entry(
             EonNextAccountBinarySensor(data.account, data.tariffs.device_info, d)
             for d in ACCOUNT_BINARY_SENSOR_DESCRIPTIONS
         ]
-    async_add_entities(entities)
+    async_add_entities(offer(data, entities))
 
 
 class EonNextEVBinarySensor(

@@ -128,7 +128,7 @@ E.ON keeps the target charge and ready-by time together, so changing one sends t
 
 ### 🚗 Two or more cars
 
-The E.ON Next app can hold more than one car on an account, and E.ON decides by itself which one to smart-charge (the car that's plugged in). The entities above follow one car: the first E.ON lists. As well as those, every car on the account gets its own device, **E.ON _make model_**, with:
+The E.ON Next app can hold more than one car on an account, and E.ON smart-charges whichever one is plugged in. The entities above follow one car: the first E.ON lists. Once the account has two or more cars, every car also gets its own device, **E.ON _make model_** (numbered if two cars share a make and model), with:
 
 | Entity | Description |
 |--------|-------------|
@@ -136,12 +136,12 @@ The E.ON Next app can hold more than one car on an account, and E.ON decides by 
 | Battery Level | That car's state of charge as E.ON last read it (`reading_at` says when) |
 | Smart Charge Window Start / End | Start of that car's next planned slot and end of its last one |
 | Last Charging Session | Energy added in that car's latest session that added any, with `recent_sessions` |
-| Target Charge, Ready By | That car's own preferences. A change goes to that car only, is read back from E.ON and gives an error if E.ON didn't keep it |
+| Target Charge, Ready By | That car's own preferences. A change takes the same path as the controls above (read fresh, read back, `preferences_changed` fired with that car's `device_id`), but goes to that car |
 | Smart Charging, Boost Charge | Suspend or resume smart charging, or start or cancel a boost, for that car only |
 
-The account also gets **Car Charging Now**: the car with a slot running now, otherwise the car E.ON is smart-controlling, otherwise `none`.
+The account also gets **Car Charging Now**: the car with an E.ON slot running now, or `none`. It changes as a slot starts or ends, not at the next poll. `managed_by_eon` names the car E.ON is smart-controlling, slot or not.
 
-Each car's plan is one extra read per poll. Every control sends that car's own device ID, so a change can never land on the other car, and nothing here switches or suspends a car you didn't change.
+A car added to the account later gets its device after the next poll, with no reload. Each car's plan is one extra read per poll. Every control sends that car's own device ID, so a change can never land on the other car, and nothing here switches or suspends a car you didn't change. With one car, none of this is added: the entities above already cover it.
 
 ### ▶️ Actions
 
@@ -399,6 +399,10 @@ After updating, Home Assistant will show a **Re-authenticate** card for E.ON Nex
 ### Device name
 
 The integration's device is called **E.ON Next**, so its entities are named e.g. "E.ON Next Target Charge" and keep their names if you link E.ON to another car. Installs set up before this change keep the device named after the car, as before, so nothing you have is renamed. You can rename the device yourself in **Settings → Devices & Services** either way.
+
+### Removing an old device
+
+If the integration stops providing a device, for example the gas meter after your account stops taking gas, the device stays with its entities showing as unavailable. To remove it, open the device in **Settings → Devices & Services → E.ON Next Home** and choose **⋮ → Delete**. Only a device none of the integration's current entities use can be deleted, and only while the integration is loaded. Your Energy dashboard history isn't affected.
 
 ### Removing the integration
 

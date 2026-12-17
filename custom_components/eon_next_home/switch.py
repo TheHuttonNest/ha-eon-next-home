@@ -11,32 +11,15 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import ATTRIBUTION
+from .const import ATTRIBUTION, MUTATION_BOOST_CHARGE, MUTATION_SMART_CONTROL
 from .coordinator import EonNextEVCoordinator, _ev_device
-from .energy import EonNextConfigEntry
-from .fleet import fleet_entities
+from .energy import EonNextConfigEntry, offer
+from .fleet import FleetBoostCharge, FleetSmartCharging, async_setup_fleet
 
 _LOGGER = logging.getLogger(__name__)
 
-# Input type: SmartControlInput { deviceId: ID!, action: SmartControlAction! }
-# SmartControlAction enum values: SUSPEND | UNSUSPEND
-MUTATION_SMART_CONTROL = """
-mutation UpdateSmartControl($deviceId: ID!, $action: SmartControlAction!) {
-  updateDeviceSmartControl(input: { deviceId: $deviceId, action: $action }) {
-    id
-  }
-}
-"""
-
-# Input type: UpdateBoostChargeInput { deviceId: String!, action: UpdateBoostChargeAction! }
-# UpdateBoostChargeAction enum values: BOOST | CANCEL
-MUTATION_BOOST_CHARGE = """
-mutation BoostCharge($deviceId: String!, $action: UpdateBoostChargeAction!) {
-  updateBoostCharge(input: { deviceId: $deviceId, action: $action }) {
-    __typename
-  }
-}
-"""
+# Changes from this platform are sent to E.ON one at a time
+PARALLEL_UPDATES = 1
 
 
 async def async_setup_entry(
@@ -48,13 +31,23 @@ async def async_setup_entry(
     coordinator: EonNextEVCoordinator = entry.runtime_data.ev
     if coordinator.has_ev:
         async_add_entities(
-            [
-                EonNextEVBoostChargeSwitch(coordinator),
-                EonNextEVSmartControlSwitch(coordinator),
-            ]
+            offer(
+                entry.runtime_data,
+                [
+                    EonNextEVBoostChargeSwitch(coordinator),
+                    EonNextEVSmartControlSwitch(coordinator),
+                ],
+            )
         )
-        # per-car controls
-        async_add_entities(fleet_entities("switch", coordinator))
+        # Each car's own controls (accounts with two or more cars)
+        async_setup_fleet(
+            entry,
+            async_add_entities,
+            lambda car, cars: [
+                FleetSmartCharging(coordinator, car, cars),
+                FleetBoostCharge(coordinator, car, cars),
+            ],
+        )
 
 
 class EonNextEVBoostChargeSwitch(CoordinatorEntity[EonNextEVCoordinator], SwitchEntity):

@@ -2204,6 +2204,190 @@ class _KrakenEV(FakeKraken):
         return await super().query(_self, query, variables)
 
 
+def _stale_meter(hass, entry):
+    """A meter device this entry no longer adds entities to, with one left on it."""
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, f"{entry.data['account_number']}_oil_meter")},
+    )
+    er.async_get(hass).async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{entry.data['account_number']}_oil_rate",
+        config_entry=entry,
+        device_id=device.id,
+    )
+    return device
+
+
+def _energy_device(hass, entry):
+    from homeassistant.helpers import device_registry as dr
+
+    identifier = (DOMAIN, f"{entry.data['account_number']}_energy")
+    devices = dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+    return next(d for d in devices if identifier in d.identifiers)
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_a_device_still_in_use_cannot_be_deleted(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    entry = _integration_entry(hass)
+    assert await _set_up(hass, entry)
+
+    device = _energy_device(hass, entry)
+    assert device is not None
+    assert not await integration.async_remove_config_entry_device(hass, entry, device)
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_a_device_with_only_disabled_entities_is_still_in_use(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    """Disabled entities aren't added, but they're still offered."""
+    from homeassistant.helpers import entity_registry as er
+
+    entry = _integration_entry(hass)
+    assert await _set_up(hass, entry)
+    device = _energy_device(hass, entry)
+    registry = er.async_get(hass)
+    on_device = er.async_entries_for_device(registry, device.id)
+    assert on_device
+    for e in on_device:
+        registry.async_update_entity(
+            e.entity_id, disabled_by=er.RegistryEntryDisabler.USER
+        )
+    # Set up again, as a reload would, so the disabled entities aren't added
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert await _set_up(hass, entry)
+    assert not er.async_entries_for_device(registry, device.id)
+
+    assert not await integration.async_remove_config_entry_device(hass, entry, device)
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_a_device_no_entity_uses_any_more_can_be_deleted(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    entry = _integration_entry(hass)
+    stale = _stale_meter(hass, entry)
+    assert await _set_up(hass, entry)
+
+    assert await integration.async_remove_config_entry_device(hass, entry, stale)
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_nothing_can_be_deleted_while_the_entry_is_not_loaded(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    entry = _integration_entry(hass)
+    stale = _stale_meter(hass, entry)
+    assert await _set_up(hass, entry)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    assert not await integration.async_remove_config_entry_device(hass, entry, stale)
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_another_accounts_entities_do_not_keep_a_device(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    """Only this entry's entities count, with a second account loaded first."""
+    other = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id="A-OTHER",
+        data={
+            "api_key": "sk_live_other",
+            "token": "t",
+            "token_expiry": int(time.time()) + 3600 * 24 * 365,
+            "account_number": "A-OTHER",
+        },
+    )
+    other.add_to_hass(hass)
+    assert await _set_up(hass, other)
+    entry = _integration_entry(hass)
+    stale = _stale_meter(hass, entry)
+    assert await _set_up(hass, entry)
+
+    assert await integration.async_remove_config_entry_device(hass, entry, stale)
+    # The other account's own device is still in use by it, not by this entry
+    assert await integration.async_remove_config_entry_device(
+        hass, entry, _energy_device(hass, other)
+    )
+    assert not await integration.async_remove_config_entry_device(
+        hass, other, _energy_device(hass, other)
+    )
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_each_platform_sends_its_changes_one_at_a_time(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    """The control platforms queue their actions; the read-only ones don't."""
+    from homeassistant.helpers.entity_platform import async_get_platforms
+
+    entry = _integration_entry(hass)
+    assert await _set_up(hass, entry, _KrakenEV(ev_linked=True))
+
+    limits = {
+        p.domain: p.parallel_updates
+        for p in async_get_platforms(hass, DOMAIN)
+        if p.config_entry is entry
+    }
+    assert limits.keys() == {"binary_sensor", "number", "sensor", "switch", "time"}
+    assert limits["sensor"] is None
+    assert limits["binary_sensor"] is None
+    for domain in ("number", "switch", "time"):
+        # One slot: a second action waits for the first to finish
+        assert limits[domain] is not None
+        assert limits[domain]._value == 1
+
+
+@patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
+async def test_two_switch_actions_reach_eon_one_after_the_other(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    from homeassistant.helpers import entity_registry as er
+
+    entry = _integration_entry(hass)
+    assert await _set_up(hass, entry, _KrakenEV(ev_linked=True))
+    switches = [
+        e.entity_id
+        for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
+        if e.domain == "switch"
+    ]
+    assert len(switches) == 2
+
+    running = 0
+    most = 0
+
+    async def slow_mutation(self, mutation, variables=None):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        # A loop timer, not asyncio.sleep: _no_sleep patches that out everywhere
+        done = hass.loop.create_future()
+        hass.loop.call_later(0.01, done.set_result, None)
+        await done
+        running -= 1
+        return {}
+
+    coordinator = "custom_components.eon_next_home.coordinator.EonNextEVCoordinator"
+    with (
+        patch(f"{coordinator}.async_linked_vehicle_id", AsyncMock(return_value="d1")),
+        patch(f"{coordinator}.async_graphql_mutation", slow_mutation),
+        patch(f"{coordinator}.async_request_refresh", AsyncMock()),
+    ):
+        await hass.services.async_call(
+            "switch", "turn_on", {"entity_id": switches}, blocking=True
+        )
+
+    assert most == 1
+
+
 @patch("custom_components.eon_next_home.energy.asyncio.sleep", _no_sleep)
 async def test_an_account_with_no_ev_still_sets_up_without_ev_entities(
     recorder_mock, hass, enable_custom_integrations

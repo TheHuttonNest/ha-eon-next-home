@@ -317,48 +317,19 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         device_id: str,
         target_soc: int | None = None,
         ready_by: str | None = None,
-    ) -> None:
-        """Set one car's target charge and/or ready-by time by its device ID.
+    ) -> dict[str, Any]:
+        """Set one car's target charge and/or ready-by time, by its device ID.
 
-        For accounts with several cars: unlike async_set_charge_preferences,
-        this writes to the given car, not whichever one E.ON lists first. A
-        value that isn't given is sent back as E.ON holds it now. The
-        preferences are read back afterwards; raises HomeAssistantError if
-        E.ON no longer lists the car or didn't keep the new values.
+        For accounts with several cars: the same as async_set_charge_preferences
+        (read fresh first, read back and confirmed, preferences_changed fired),
+        but written to the given car rather than the one E.ON lists first.
         """
         if target_soc is None and ready_by is None:
             raise HomeAssistantError("Give a target charge, a ready-by time or both")
         async with self._prefs_lock:
-            self._prefs_version += 1
-            self._prefs_writing += 1
-            try:
-                now = await self._async_read_preferences()
-                car = _device_by_id(now, device_id)
-                if car is None:
-                    raise HomeAssistantError(
-                        "E.ON Next no longer lists this car; nothing was changed"
-                    )
-                current = describe_preferences(_schedules_of(car))
-                target = int(
-                    target_soc
-                    if target_soc is not None
-                    else current["target_charge"] or DEFAULT_TARGET_SOC
-                )
-                when = (ready_by or current["ready_by"] or DEFAULT_READY_BY)[:5]
-                await self.async_set_preferences(when, target, device_id)
-                back = await self._async_read_preferences()
-                kept = describe_preferences(
-                    _schedules_of(_device_by_id(back, device_id) or {})
-                )
-                if kept["target_charge"] != target or kept["ready_by"] != when:
-                    raise HomeAssistantError(
-                        f"E.ON Next didn't keep {target}% by {when}; it holds "
-                        f"{kept['target_charge']}% by {kept['ready_by']}"
-                    )
-            finally:
-                self._prefs_writing -= 1
-        self._start_busy()
-        await self.async_request_refresh()
+            return await self._async_write_preferences(
+                target_soc, ready_by, True, None, device_id=device_id
+            )
 
     async def async_set_charge_preferences(
         self,
@@ -393,20 +364,29 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         announce: bool,
         expected_vehicle_id: str | None,
         expected_target: int | None = None,
+        *,
+        device_id: str | None = None,
     ) -> dict[str, Any]:
         """async_set_charge_preferences, for a caller already holding _prefs_lock.
 
         With expected_target, nothing is sent unless E.ON still holds that
         target (TargetChangedError): a replan uses it so a change made in the
-        E.ON Next app part-way through isn't overwritten.
+        E.ON Next app part-way through isn't overwritten. With device_id, the
+        write goes to that car (one of several on the account) instead of the
+        one E.ON lists first.
         """
         self._prefs_version += 1
         self._prefs_writing += 1
         try:
             now = await self._async_read_preferences()
-            ev = _checked_vehicle(now, expected_vehicle_id)
+            ev = (
+                _listed_car(now, device_id)
+                if device_id
+                else _checked_vehicle(now, expected_vehicle_id)
+            )
             if self._note_outside_change(self.data, now):
-                self._show_schedules(ev.get("id"), _schedules_of(ev))
+                first = _ev_device(now)
+                self._show_schedules(first.get("id"), _schedules_of(first))
             previous = _schedules_of(ev)
             current = describe_preferences(previous)
             if (
@@ -430,6 +410,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 ev["id"],
                 previous,
                 announce,
+                by_id=bool(device_id),
             )
         finally:
             self._prefs_writing -= 1
@@ -691,11 +672,14 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         device_id: str,
         previous: list[dict[str, Any]],
         announce: bool,
+        *,
+        by_id: bool = False,
     ) -> dict[str, Any]:
         """Read back what was just written; show it, announce it, or raise.
 
         device_id and previous are the car and preferences E.ON held just
-        before the write.
+        before the write. With by_id the car is found by its ID (one of
+        several), not as the car E.ON lists first.
         """
         expected = normalise_schedules(
             [
@@ -706,8 +690,11 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         for attempt in range(2):
             if attempt:
                 await asyncio.sleep(CONFIRM_RETRY_DELAY)
-            ev = _checked_vehicle(
-                await self._async_read_preferences(), device_id, written=True
+            back = await self._async_read_preferences()
+            ev = (
+                _listed_car(back, device_id, written=True)
+                if by_id
+                else _checked_vehicle(back, device_id, written=True)
             )
             schedules = _schedules_of(ev)
             if normalise_schedules(schedules) == expected:
@@ -896,7 +883,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 **await self.async_graphql_query(QUERY_DISPATCHES, {"deviceId": ev_id}),
             }
 
-        # every car on the account, each with its own plan
+        # Each car's own plan (several cars on one account)
         data = {**data, "ev_fleet": await self._async_fleet(data, ev_id)}
 
         self._sync_device_info(_ev_device(data))
@@ -914,10 +901,13 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
     async def _async_fleet(
         self, data: dict[str, Any], ev_id: str | None
     ) -> list[dict[str, Any]]:
-        """every EV on the account with its own planned dispatches.
+        """Each EV's own planned dispatches, as [{"id", "plan"}].
 
-        Only reads: the car already followed reuses its dispatches, each other car
-        gets one flexPlannedDispatches query. A failed read keeps that car's last plan.
+        Only the plan is kept here; everything else about a car (preferences
+        included) is read from data["devices"], so there is one copy of it.
+        Only reads: the car already followed reuses its dispatches, each other
+        car gets one flexPlannedDispatches query. A failed read keeps that
+        car's last plan.
         """
         previous = {
             car.get("id"): car for car in ((self.data or {}).get("ev_fleet") or [])
@@ -941,7 +931,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                         "Plan for another car not read (%s); keeping last", err
                     )
                     plan = (previous.get(car_id) or {}).get("plan") or []
-            fleet.append({**device, "plan": plan})
+            fleet.append({"id": car_id, "plan": plan})
         return fleet
 
     def _adapt_interval(self, data: dict[str, Any]) -> None:
@@ -1284,6 +1274,35 @@ def _reading(value: Any) -> float | None:
         return float((value or {}).get("value"))
     except (TypeError, ValueError):
         return None
+
+
+def fleet_cars(data: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Every EV on the account, each with its own planned dispatches as "plan"."""
+    plans = {
+        c.get("id"): c.get("plan") or [] for c in (data or {}).get("ev_fleet") or []
+    }
+    return [
+        {**d, "plan": plans.get(d["id"], [])}
+        for d in (data or {}).get("devices") or []
+        if d.get("deviceType") == "ELECTRIC_VEHICLES" and d.get("id")
+    ]
+
+
+def _listed_car(
+    data: dict[str, Any], device_id: str, *, written: bool = False
+) -> dict[str, Any]:
+    """The car with this ID in freshly read data; raises if E.ON no longer lists it."""
+    car = _device_by_id(data, device_id)
+    if car is not None:
+        return car
+    if written:
+        raise VehicleSwitchedError(
+            "The charging preferences were sent, but E.ON Next no longer lists "
+            "this car, so they couldn't be confirmed"
+        )
+    raise ServiceValidationError(
+        "E.ON Next no longer lists this car; nothing was changed"
+    )
 
 
 def _device_by_id(data: dict[str, Any], device_id: str) -> dict[str, Any] | None:

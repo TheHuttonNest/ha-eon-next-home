@@ -14,10 +14,13 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import ATTRIBUTION
 from .coordinator import EonNextEVCoordinator
-from .energy import EonNextConfigEntry
-from .fleet import fleet_entities
+from .energy import EonNextConfigEntry, offer
+from .fleet import FleetReadyBy, async_setup_fleet
 
 _LOGGER = logging.getLogger(__name__)
+
+# Changes from this platform are sent to E.ON one at a time
+PARALLEL_UPDATES = 1
 
 
 async def async_setup_entry(
@@ -28,9 +31,15 @@ async def async_setup_entry(
     """Set up E.ON Next EV time entities."""
     coordinator: EonNextEVCoordinator = entry.runtime_data.ev
     if coordinator.has_ev:
-        async_add_entities([EonNextEVReadyByTime(coordinator)])
-        # per-car controls
-        async_add_entities(fleet_entities("time", coordinator))
+        async_add_entities(
+            offer(entry.runtime_data, [EonNextEVReadyByTime(coordinator)])
+        )
+        # Each car's own control (accounts with two or more cars)
+        async_setup_fleet(
+            entry,
+            async_add_entities,
+            lambda car, cars: [FleetReadyBy(coordinator, car, cars)],
+        )
 
 
 def _parse_time(value: str | None) -> time | None:

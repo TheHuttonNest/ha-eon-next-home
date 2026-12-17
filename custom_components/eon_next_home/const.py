@@ -356,3 +356,23 @@ VEHICLE_LINK_BROKEN_STATES = frozenset({"AUTHENTICATION_FAILED", "LOST_CONNECTIO
 
 ISSUE_VEHICLE_LINK = "vehicle_link_problem"
 ISSUE_TARIFF_ENDING = "tariff_ending"
+
+# Input type: SmartControlInput { deviceId: ID!, action: SmartControlAction! }
+# SmartControlAction enum values: SUSPEND | UNSUSPEND
+MUTATION_SMART_CONTROL = """
+mutation UpdateSmartControl($deviceId: ID!, $action: SmartControlAction!) {
+  updateDeviceSmartControl(input: { deviceId: $deviceId, action: $action }) {
+    id
+  }
+}
+"""
+
+# Input type: UpdateBoostChargeInput { deviceId: String!, action: UpdateBoostChargeAction! }
+# UpdateBoostChargeAction enum values: BOOST | CANCEL
+MUTATION_BOOST_CHARGE = """
+mutation BoostCharge($deviceId: String!, $action: UpdateBoostChargeAction!) {
+  updateBoostCharge(input: { deviceId: $deviceId, action: $action }) {
+    __typename
+  }
+}
+"""

@@ -7,7 +7,7 @@ source_paths = [
     "custom_components/eon_next_home/energy.py",
 ]
 pytest_add_cli_args_test_selection = ["tests/"]
-also_copy = ["pytest.ini", "custom_components/", "tests/"]
+also_copy = ["pytest.ini", "README.md", "scripts/", "custom_components/", "tests/"]
 
 [tool.ruff]
 target-version = "py313"

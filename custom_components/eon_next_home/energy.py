@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from typing import TYPE_CHECKING, Any
@@ -32,6 +32,7 @@ from homeassistant.const import UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -94,6 +95,15 @@ class EonNextData:
     meter_info: EonNextMeterInfoCoordinator | None = None
     # Balance and payments (account.py)
     account: EonNextAccountCoordinator | None = None
+    # Unique ids of the entities the platforms offered, disabled ones included:
+    # a device with none of them on it is no longer in use
+    offered: set[str] = field(default_factory=set)
+
+
+def offer[E: Entity](data: EonNextData, entities: Sequence[E]) -> Sequence[E]:
+    """Note the entities a platform is about to add, and pass them on."""
+    data.offered.update(e.unique_id for e in entities if e.unique_id)
+    return entities
 
 
 type EonNextConfigEntry = ConfigEntry[EonNextData]
