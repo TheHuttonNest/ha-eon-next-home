@@ -156,7 +156,9 @@ async def test_a_car_added_later_appears_without_a_reload(
     ids = _fleet_entities(hass, entry)
     assert f"{ACCOUNT}_fleet_CAR1_target_charge" in ids
     assert f"{ACCOUNT}_fleet_CAR2_target_charge" in ids
-    assert hass.states.get(ids[f"{ACCOUNT}_fleet_CAR2_target_charge"]).state == "100"
+    assert (
+        float(hass.states.get(ids[f"{ACCOUNT}_fleet_CAR2_target_charge"]).state) == 100
+    )
     # Offered, so the new devices can't be deleted while in use
     assert f"{ACCOUNT}_fleet_CAR2_boost_charge" in entry.runtime_data.offered
 
@@ -184,13 +186,13 @@ async def test_the_first_cars_control_is_not_reported_as_an_outside_change(
         )
         await hass.async_block_till_done()
     # Straight away, the per-car control and the original one agree
-    assert hass.states.get("number.e_on_skoda_enyaq_target_charge").state == "80"
+    assert float(hass.states.get("number.e_on_skoda_enyaq_target_charge").state) == 80
     original = next(
         e.entity_id
         for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)
         if e.domain == "number" and "_fleet_" not in e.unique_id
     )
-    assert hass.states.get(original).state == "80"
+    assert float(hass.states.get(original).state) == 80
 
     await _poll(hass, entry, fake)
     assert [(e.data["changed_by"], e.data["target_charge"]) for e in seen] == [
@@ -210,8 +212,8 @@ async def test_the_per_car_control_follows_a_change_made_by_the_original(
         await entry.runtime_data.ev.async_set_charge_preferences(target_soc=80)
         await hass.async_block_till_done()
     # No poll in between: one copy of the preferences, so no stale value
-    assert hass.states.get("number.e_on_skoda_enyaq_target_charge").state == "80"
-    assert hass.states.get("number.e_on_cupra_raval_target_charge").state == "100"
+    assert float(hass.states.get("number.e_on_skoda_enyaq_target_charge").state) == 80
+    assert float(hass.states.get("number.e_on_cupra_raval_target_charge").state) == 100
 
 
 async def test_car_charging_now_changes_when_a_slot_starts_and_ends(
