@@ -128,7 +128,7 @@ E.ON keeps the target charge and ready-by time together, so changing one sends t
 
 ### 🚗 Two or more cars
 
-The E.ON Next app can hold more than one car on an account, and E.ON smart-charges whichever one is plugged in. The entities above follow one car: the first E.ON lists. Once the account has two or more cars, every car also gets its own device, **E.ON _make model_** (numbered if two cars share a make and model), with:
+The E.ON Next app can hold more than one car on an account, and E.ON smart-charges whichever one is plugged in. The entities above follow one car: the first E.ON lists. Once the account has two or more cars, every car also gets its own device, **E.ON _make model_** (numbered, in order of E.ON device ID, if two cars share a make and model), with:
 
 | Entity | Description |
 |--------|-------------|

@@ -347,6 +347,16 @@ def test_cars_of_the_same_make_and_model_are_numbered() -> None:
     assert car_label({"id": "X"}, [{"id": "X"}]) == "EV"
 
 
+def test_a_cars_number_stays_with_it_whatever_order_eon_lists_them_in() -> None:
+    a = {"id": "A", "make": "Skoda", "model": "Enyaq"}
+    b = {"id": "B", "make": "Skoda", "model": "Enyaq"}
+    c = {"id": "C", "make": "CUPRA", "model": "Raval"}
+    for cars in ([a, b, c], [b, a, c], [c, b, a]):
+        assert car_label(a, cars) == "Skoda Enyaq 1"
+        assert car_label(b, cars) == "Skoda Enyaq 2"
+        assert car_label(c, cars) == "CUPRA Raval"
+
+
 def test_every_entity_on_a_car_names_its_device() -> None:
     car = {"id": "CAR2", "make": "CUPRA", "model": "Raval"}
     info = fleet_device_info("A-1", car, [car])

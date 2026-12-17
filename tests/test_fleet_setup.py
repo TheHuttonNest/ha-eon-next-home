@@ -144,6 +144,21 @@ async def test_two_cars_of_the_same_model_get_their_own_names(
     )
 
 
+async def test_same_model_numbers_follow_the_car_not_eons_order(
+    recorder_mock, hass, enable_custom_integrations
+) -> None:
+    # E.ON lists CAR2 first; numbering goes by device ID, so CAR1 is still 1
+    fake = _KrakenCars(_car("CAR2", "Skoda", "Enyaq"), _car("CAR1", "Skoda", "Enyaq"))
+    entry = await _start(hass, fake)
+    ids = _fleet_entities(hass, entry)
+    assert ids[f"{ACCOUNT}_fleet_CAR1_target_charge"] == (
+        "number.e_on_skoda_enyaq_1_target_charge"
+    )
+    assert ids[f"{ACCOUNT}_fleet_CAR2_target_charge"] == (
+        "number.e_on_skoda_enyaq_2_target_charge"
+    )
+
+
 async def test_a_car_added_later_appears_without_a_reload(
     recorder_mock, hass, enable_custom_integrations
 ) -> None:

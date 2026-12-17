@@ -50,16 +50,21 @@ type CarList = list[dict[str, Any]]
 
 
 def car_label(car: dict[str, Any], cars: CarList) -> str:
-    """The car's make and model; numbered when another car has the same ones."""
+    """The car's make and model; numbered when another car has the same ones.
+
+    Numbered in order of device ID, not the order E.ON lists the cars in: that
+    order can change (a car added, or the followed car moved to the front), and
+    a car's number shouldn't move to another car when it does.
+    """
     base = " ".join(x for x in (car.get("make"), car.get("model")) if x) or "EV"
-    same = [
-        c.get("id")
+    same = sorted(
+        str(c.get("id"))
         for c in cars
         if (" ".join(x for x in (c.get("make"), c.get("model")) if x) or "EV") == base
-    ]
-    if len(same) < MIN_CARS or car.get("id") not in same:
+    )
+    if len(same) < MIN_CARS or str(car.get("id")) not in same:
         return base
-    return f"{base} {same.index(car.get('id')) + 1}"
+    return f"{base} {same.index(str(car.get('id'))) + 1}"
 
 
 def fleet_device_info(account: str, car: dict[str, Any], cars: CarList) -> DeviceInfo:
