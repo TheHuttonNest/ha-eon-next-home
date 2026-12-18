@@ -35,6 +35,7 @@ from .const import (
     CONF_STATISTICS_VERSION,
     CONF_TOKEN,
     CONF_TOKEN_EXPIRY,
+    CONF_VEHICLE_ID,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     MIN_SCAN_INTERVAL,
@@ -148,6 +149,10 @@ class EonNextHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 data = dict(auth_data)
                 if device_id := reauth_entry.data.get(CONF_DEVICE_ID):
                     data[CONF_DEVICE_ID] = device_id
+                # The car chosen on an account with more than one: without it
+                # the entities and actions would move to E.ON's first car
+                if vehicle_id := reauth_entry.data.get(CONF_VEHICLE_ID):
+                    data[CONF_VEHICLE_ID] = vehicle_id
                 # An entry migrated from minor version 1 keeps its device named
                 # after the car; that migration won't run again to restore this
                 if reauth_entry.data.get(CONF_NAME_DEVICE_AFTER_VEHICLE):
@@ -194,9 +199,11 @@ class EonNextHomeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(account_number)
             self._abort_if_unique_id_configured()
             data = {**entry.data, CONF_ACCOUNT_NUMBER: account_number}
-            # The cached device belongs to the old account, and so does its
-            # readings import: the new one's starts as a fresh setup's does
+            # The cached device and the chosen car belong to the old account,
+            # and so does its readings import: the new one's starts as a fresh
+            # setup's does
             data.pop(CONF_DEVICE_ID, None)
+            data.pop(CONF_VEHICLE_ID, None)
             data.pop(CONF_STATISTICS_VERSION, None)
             data.pop(CONF_BACKFILL_PROGRESS, None)
             return self.async_update_reload_and_abort(
