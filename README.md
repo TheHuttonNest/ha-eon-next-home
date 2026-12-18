@@ -141,7 +141,7 @@ The E.ON Next app can hold more than one car on an account, and E.ON smart-charg
 
 The account also gets **Car Charging Now**: the car with an E.ON slot running now, or `none`. It changes as a slot starts or ends, not at the next poll. `managed_by_eon` names the car E.ON is smart-controlling, slot or not.
 
-A car added to the account later gets its device after the next poll, with no reload. Each car's plan is one extra read per poll. Every control sends that car's own device ID, so a change can never land on the other car, and nothing here switches or suspends a car you didn't change. With one car, none of this is added: the entities above already cover it.
+A car added to the account later gets its device after the next poll, with no reload. Each other car's plan is one extra read per poll, skipped while E.ON reports that car as away or unplugged (`SMART_CONTROL_NOT_AVAILABLE`), when it has no plan. Every control sends that car's own device ID, so a change can never land on the other car, and nothing here switches or suspends a car you didn't change. With one car, none of this is added: the entities above already cover it.
 
 ### ▶️ Actions
 

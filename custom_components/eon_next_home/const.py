@@ -350,6 +350,10 @@ SMART_CONTROL_READY_STATES = frozenset(
     {"SMART_CONTROL_CAPABLE", "SMART_CONTROL_IN_PROGRESS", "BOOSTING"}
 )
 
+# Away or unplugged. E.ON has had no plan for a car in this state, so another
+# car's plan isn't read while it's in it: one request a poll saved per car
+SMART_CONTROL_NOT_AVAILABLE = "SMART_CONTROL_NOT_AVAILABLE"
+
 # SmartFlexDeviceState values meaning E.ON can no longer control the vehicle until
 # the user reconnects it (re-authorises it with the car maker) in the E.ON Next app
 VEHICLE_LINK_BROKEN_STATES = frozenset({"AUTHENTICATION_FAILED", "LOST_CONNECTION"})

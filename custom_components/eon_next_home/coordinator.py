@@ -59,6 +59,7 @@ from .const import (
     QUERY_EV_DATA_NO_OCPP,
     QUERY_EV_DATA_WITH_DISPATCHES,
     QUERY_EV_DATA_WITH_DISPATCHES_NO_OCPP,
+    SMART_CONTROL_NOT_AVAILABLE,
     VEHICLE_LINK_BROKEN_STATES,
     WEEKDAYS,
     WEEKEND,
@@ -906,8 +907,9 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         Only the plan is kept here; everything else about a car (preferences
         included) is read from data["devices"], so there is one copy of it.
         Only reads: the car already followed reuses its dispatches, each other
-        car gets one flexPlannedDispatches query. A failed read keeps that
-        car's last plan.
+        car gets one flexPlannedDispatches query unless E.ON can't reach it
+        (away or unplugged), when it has no plan and isn't asked. A failed read
+        keeps that car's last plan.
         """
         previous = {
             car.get("id"): car for car in ((self.data or {}).get("ev_fleet") or [])
@@ -919,6 +921,10 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 continue
             if car_id == ev_id:
                 plan = data.get("flexPlannedDispatches") or []
+            elif (device.get("status") or {}).get(
+                "currentState"
+            ) == SMART_CONTROL_NOT_AVAILABLE:
+                plan = []
             else:
                 try:
                     plan = (
