@@ -135,6 +135,32 @@ async def test_a_failed_plan_read_keeps_that_cars_last_plan(make_coord) -> None:
     }
 
 
+async def test_a_car_eon_cant_reach_is_not_asked_for_its_plan(make_coord) -> None:
+    coord = make_coord()
+    # Even a plan kept from before isn't shown once the car is away or unplugged
+    coord.data = {"ev_fleet": [{"id": "CAR2", "plan": ["old-plan"]}]}
+    plan = [_slot("2026-12-16T00:00:00+00:00", "2026-12-16T04:00:00+00:00")]
+    away = _car("CAR2", state="SMART_CONTROL_NOT_AVAILABLE")
+    plugged_in = _car("CAR3", state="SMART_CONTROL_CAPABLE")
+    data = {
+        "devices": [
+            _ev("DEV1"),
+            *({k: v for k, v in c.items() if k != "plan"} for c in (away, plugged_in)),
+        ],
+        "flexPlannedDispatches": ["followed-plan"],
+    }
+    query = AsyncMock(return_value={"flexPlannedDispatches": plan})
+    with patch.object(coord, "async_graphql_query", query):
+        fleet = await coord._async_fleet(data, "DEV1")
+    # Only the plugged-in car is asked for: one request, not two
+    query.assert_awaited_once_with(QUERY_DISPATCHES, {"deviceId": "CAR3"})
+    assert {c["id"]: c["plan"] for c in fleet} == {
+        "DEV1": ["followed-plan"],
+        "CAR2": [],
+        "CAR3": plan,
+    }
+
+
 # ── Charging history: sessions kept per car ─────────────────────────────────
 
 
