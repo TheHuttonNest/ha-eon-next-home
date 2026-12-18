@@ -453,7 +453,7 @@ When a car is plugged in, its automation sets **Vehicle Choice** to it, which su
 - This has been tried with a Tesla Model 3 and a Skoda Enyaq sharing an Easee charger, and no other cars or chargers. The hand-over uses E.ON's own pause and resume, which aren't specific to a make, but if your cars behave differently please open an issue saying what you see.
 - Only one car can be smart charged at a time.
 - With the hand-over automations, the car that isn't chosen charges only if you start it yourself, at your normal rate, and if the plugged-in sensor names the wrong car (for example, a car's cloud data is out of date), E.ON is switched to that car until the sensor corrects itself.
-- The target charge and ready-by time are kept per car by E.ON, so each car keeps its own.
+- E.ON keeps the target charge and ready-by time per car, but re-linking a car, or E.ON itself, can reset them to its default of 80% by 08:00.
 - The **Charged Last 24 Hours** sensor covers both cars, because E.ON doesn't say which car a slot was for.
 
 ### Removing the integration

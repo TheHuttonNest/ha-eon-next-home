@@ -1196,6 +1196,172 @@ async def test_any_failure_putting_a_car_back_goes_on_to_the_next(
     ]
 
 
+async def test_a_failed_poll_overtaken_by_a_choice_keeps_what_is_shown(
+    make_coord,
+) -> None:
+    # The poll went out for the Skoda; the Tesla was chosen and shown while it
+    # was out, then the poll failed. What the choice showed stays, available.
+    coord = make_coord(data={**BASE_DATA, "token_expiry": 2**40})
+    shown = {"devices": [TESLA, SKODA], "flexPlannedDispatches": []}
+    coord.data = shown
+
+    async def fail(*_):
+        coord._choice = coord._refreshed_choice = object()  # a choice made
+        raise UpdateFailed("Cannot connect to E.ON Next")
+
+    with patch.object(coord, "_async_fetch", AsyncMock(side_effect=fail)):
+        assert await coord._async_update_data() is shown
+    assert coord._good_at is None  # not counted as a good poll
+
+
+async def test_a_failed_overtaken_poll_leaves_a_failed_refresh_failed(
+    make_coord,
+) -> None:
+    # The choice's own refresh failed first: the overtaken poll failing too
+    # mustn't mark the entities available again.
+    coord = make_coord(data={**BASE_DATA, "token_expiry": 2**40})
+    coord.data = {"devices": [TESLA, SKODA], "flexPlannedDispatches": []}
+    coord.last_update_success = False
+
+    async def fail(*_):
+        coord._choice = object()
+        raise UpdateFailed("Cannot connect to E.ON Next")
+
+    with (
+        patch.object(coord, "_async_fetch", AsyncMock(side_effect=fail)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+
+
+async def test_a_failed_poll_overtaken_by_a_failed_hand_over_still_fails(
+    make_coord,
+) -> None:
+    # A failed hand-over replaces the choice token but no refresh follows it,
+    # so the poll's failure is judged as any other.
+    coord = make_coord(data={**BASE_DATA, "token_expiry": 2**40})
+    coord.data = {"devices": [TESLA, SKODA], "flexPlannedDispatches": []}
+
+    async def fail(*_):
+        coord._choice = object()  # as a failed hand-over does
+        raise UpdateFailed("Cannot connect to E.ON Next")
+
+    with (
+        patch.object(coord, "_async_fetch", AsyncMock(side_effect=fail)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+
+
+async def test_a_rate_limited_overtaken_poll_leaves_a_failed_refresh_failed(
+    make_coord,
+) -> None:
+    # Within the rate-limit ride-out window, but the choice's refresh failed
+    # already: the failure stands.
+    coord = make_coord(data={**BASE_DATA, "token_expiry": 2**40})
+    coord.data = {"devices": [TESLA, SKODA], "flexPlannedDispatches": []}
+    coord._note_good_poll()
+    coord.last_update_success = False
+
+    async def fail(*_):
+        coord._choice = coord._refreshed_choice = object()
+        raise UpdateFailed(coord_mod.RATE_LIMIT_ERROR)
+
+    with (
+        patch.object(coord, "_async_fetch", AsyncMock(side_effect=fail)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+
+
+async def test_a_rate_limited_poll_not_overtaken_is_still_ridden_out(
+    make_coord,
+) -> None:
+    coord = make_coord(data={**BASE_DATA, "token_expiry": 2**40})
+    held = {"devices": [TESLA], "flexPlannedDispatches": []}
+    coord.data = held
+    coord._note_good_poll()
+    with patch.object(
+        coord,
+        "_async_fetch",
+        AsyncMock(side_effect=UpdateFailed(coord_mod.RATE_LIMIT_ERROR)),
+    ):
+        assert await coord._async_update_data() is held
+
+
+async def test_only_a_choice_that_went_through_counts_as_refreshed(
+    make_coord, smart_control
+) -> None:
+    coord = make_coord()
+    smart_control.side_effect = _refusing(("S-409a", "UNSUSPEND"))
+    with pytest.raises(HomeAssistantError):
+        await _choose(coord, "S-409a", _status(TESLA, False), _status(SKODA, True))
+    assert coord._refreshed_choice is not coord._choice
+    smart_control.side_effect = None
+    await _choose(coord, "S-409a", _status(TESLA, False), _status(SKODA, True))
+    assert coord._refreshed_choice is coord._choice
+
+
+async def test_dropping_a_choice_counts_as_refreshed(make_coord) -> None:
+    coord = make_coord(data={**BASE_DATA, CONF_VEHICLE_ID: "S-409a"})
+    with patch.object(coord, "async_refresh", AsyncMock()):
+        await coord.async_follow_automatically()
+    assert coord._refreshed_choice is coord._choice
+
+
+async def test_a_failed_poll_not_overtaken_still_fails(make_coord) -> None:
+    coord = make_coord(data={**BASE_DATA, "token_expiry": 2**40})
+    coord.data = {"devices": [TESLA], "flexPlannedDispatches": []}
+    with (
+        patch.object(
+            coord,
+            "_async_fetch",
+            AsyncMock(side_effect=UpdateFailed("Cannot connect to E.ON Next")),
+        ),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+
+
+async def test_a_failed_overtaken_poll_before_any_data_still_fails(
+    make_coord,
+) -> None:
+    coord = make_coord(data={**BASE_DATA, "token_expiry": 2**40})
+    coord.data = None
+
+    async def fail(*_):
+        coord._choice = object()
+        raise UpdateFailed("Cannot connect to E.ON Next")
+
+    with (
+        patch.object(coord, "_async_fetch", AsyncMock(side_effect=fail)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+
+
+async def test_an_overtaken_answer_leaves_a_failed_refresh_failed(
+    make_coord,
+) -> None:
+    # The choice's refresh failed before this older poll answered: the older
+    # answer is dropped and the failure stands.
+    coord = make_coord(data={**BASE_DATA, "token_expiry": 2**40})
+    coord.data = {"devices": [TESLA, SKODA], "flexPlannedDispatches": []}
+    coord.last_update_success = False
+
+    async def answer(query, variables):
+        if query == QUERY_DISPATCHES:
+            coord._choice = coord._refreshed_choice = object()
+            return {"flexPlannedDispatches": DISPATCHES[:1]}
+        return {"devices": [SKODA, TESLA], "flexPlannedDispatches": []}
+
+    with (
+        patch.object(coord, "async_graphql_query", AsyncMock(side_effect=answer)),
+        pytest.raises(UpdateFailed),
+    ):
+        await coord._async_update_data()
+
+
 async def test_a_poll_from_before_choosing_the_same_car_again_is_dropped(
     make_coord, smart_control
 ) -> None:
@@ -1704,6 +1870,25 @@ async def test_a_chosen_car_is_shown_with_its_settings_read_just_now(
     shown = coord.data["devices"][0]
     assert shown["id"] == "T-3df0"
     assert shown["preferences"] == new["preferences"]
+
+
+async def test_a_chosen_car_is_shown_with_its_state_read_just_now(
+    make_coord,
+) -> None:
+    # Held from the last poll as off the cable; read just now, E.ON is smart
+    # charging it. Fields only a full poll reads are kept.
+    coord = make_coord()
+    old = {**TESLA, "status": {**TESLA["status"], "currentState": OFF_CABLE, "x": 1}}
+    new = _state(TESLA, IN_PROGRESS)
+    coord.data = coord_mod._with_legacy_keys({"devices": [SKODA, old]})
+    with (
+        patch.object(coord, "async_graphql_query", _listed(SKODA, new)),
+        patch.object(coord, "async_refresh", AsyncMock()),
+    ):
+        await coord.async_choose_vehicle("T-3df0")
+    status = coord.data["devices"][0]["status"]
+    assert status["currentState"] == IN_PROGRESS
+    assert status["x"] == 1
 
 
 def test_the_preferences_read_asks_for_each_cars_state() -> None:
