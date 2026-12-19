@@ -8,6 +8,7 @@ never whichever car E.ON lists first.
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -18,6 +19,8 @@ from custom_components.eon_next_home import coordinator as coord_mod
 from custom_components.eon_next_home.const import (
     EVENT_PREFERENCES_CHANGED,
     MUTATION_SET_DEVICE_PREFS,
+    QUERY_DEVICE_PREFERENCES,
+    QUERY_DISPATCHES,
 )
 
 DAYS = ("MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY")
@@ -226,3 +229,53 @@ async def test_writing_another_car_fires_its_own_event(hass, make_coord) -> None
     assert [(e.data["device_id"], e.data["ready_by"]) for e in seen] == [
         ("CAR2", "06:00")
     ]
+
+
+def _target_shown(data, car):
+    device = next(d for d in data["devices"] if d["id"] == car)
+    held = coord_mod.describe_preferences(coord_mod._schedules_of(device))
+    return held["target_charge"]
+
+
+async def test_a_poll_overlapping_a_write_keeps_every_cars_new_values(
+    make_coord,
+) -> None:
+    """A poll already out when a car is written answers from before the write.
+
+    The write's read-back is newer, so it stays shown for that car whichever
+    position E.ON lists it in, not only for the car listed first. E.ON holds
+    the new value either way; this is about what Home Assistant shows until
+    the next poll.
+    """
+    coord = _coord(make_coord)
+    before = _two_cars(second=_week("04:00:00", 80.0))
+    coord.data = coord_mod._with_legacy_keys(before)
+    in_flight = asyncio.Event()
+    release = asyncio.Event()
+    write_reads = [before, _two_cars(second=_week("04:00:00", 90.0))]
+
+    async def query(query, _variables=None):
+        if query == QUERY_DEVICE_PREFERENCES:
+            return write_reads.pop(0)
+        if query == QUERY_DISPATCHES:
+            return {"flexPlannedDispatches": []}
+        # The poll: held until the write is done, then answering with what
+        # E.ON held when it was asked
+        in_flight.set()
+        await release.wait()
+        return {**before, "flexPlannedDispatches": []}
+
+    with (
+        patch.object(coord, "async_graphql_query", AsyncMock(side_effect=query)),
+        patch.object(coord, "async_graphql_mutation", AsyncMock()),
+        patch.object(coord_mod.asyncio, "sleep", _no_sleep),
+    ):
+        poll = asyncio.create_task(coord._async_update_data())
+        await in_flight.wait()
+        await coord.async_set_device_preferences("CAR2", target_soc=90)
+        assert _target_shown(coord.data, "CAR2") == 90
+        release.set()
+        data = await poll
+
+    assert _target_shown(data, "CAR2") == 90
+    assert _target_shown(data, "CAR1") == 100

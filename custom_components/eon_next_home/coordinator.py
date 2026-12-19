@@ -773,17 +773,27 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         return True
 
     def _keep_shown_preferences(self, data: dict[str, Any]) -> dict[str, Any]:
-        """data with the EV's preferences as currently shown, if it's the same car."""
-        shown = _ev_device(self.data)
-        if not shown or shown.get("id") != _ev_device(data).get("id"):
+        """data with each car's preferences as currently shown.
+
+        Every car already shown keeps what's shown, wherever E.ON lists it: a
+        write to any car can overlap the poll. A car the poll finds for the
+        first time shows what E.ON holds.
+        """
+        shown = {
+            d["id"]: d.get("preferences")
+            for d in ((self.data or {}).get("devices") or [])
+            if d.get("deviceType") == "ELECTRIC_VEHICLES" and d.get("id")
+        }
+        devices = data.get("devices") or []
+        if not any(d.get("id") in shown for d in devices):
             return data
-        devices = [
-            {**d, "preferences": shown.get("preferences")}
-            if d.get("id") == shown["id"]
-            else d
-            for d in data.get("devices") or []
-        ]
-        return {**data, "devices": devices}
+        return {
+            **data,
+            "devices": [
+                {**d, "preferences": shown[d["id"]]} if d.get("id") in shown else d
+                for d in devices
+            ],
+        }
 
     def _fire_preferences_changed(
         self,
