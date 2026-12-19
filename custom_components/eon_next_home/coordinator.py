@@ -40,6 +40,7 @@ from .const import (
     CONF_SCAN_INTERVAL,
     CONF_TOKEN,
     CONF_TOKEN_EXPIRY,
+    CONF_VEHICLE_ID,
     DEFAULT_READY_BY,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_TARGET_SOC,
@@ -51,6 +52,7 @@ from .const import (
     ISSUE_VEHICLE_LINK,
     MIN_SCAN_INTERVAL,
     MUTATION_SET_DEVICE_PREFS,
+    MUTATION_SMART_CONTROL,
     PLAN_CHECK_SECONDS,
     PLAN_CHECKS,
     QUERY_DEVICE_PREFERENCES,
@@ -59,6 +61,7 @@ from .const import (
     QUERY_EV_DATA_NO_OCPP,
     QUERY_EV_DATA_WITH_DISPATCHES,
     QUERY_EV_DATA_WITH_DISPATCHES_NO_OCPP,
+    SMART_CONTROL_MANAGED_STATES,
     SMART_CONTROL_NOT_AVAILABLE,
     VEHICLE_LINK_BROKEN_STATES,
     WEEKDAYS,
@@ -196,6 +199,20 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
 
         self.account_number: str = entry.data[CONF_ACCOUNT_NUMBER]
         self.device_id: str | None = entry.data.get(CONF_DEVICE_ID)
+        # The car last followed. Unlike device_id it outlives an answer with
+        # no car, so Automatic can stay on it once E.ON lists cars again
+        self._followed: str | None = self.device_id
+        # The car chosen with the Vehicle Choice select. None is Automatic:
+        # follow the car E.ON is smart charging (see _car_to_follow)
+        self.chosen_vehicle_id: str | None = entry.data.get(CONF_VEHICLE_ID)
+        # Replaced by every choice, and every failed hand-over, so a poll sent
+        # before one (even of the same car, e.g. to resume its smart
+        # charging) can tell it was overtaken
+        self._choice = object()
+        # The choice (above) last made and then refreshed: a choice that went
+        # through, or dropping one. A failed hand-over replaces _choice too,
+        # but no refresh follows it
+        self._refreshed_choice = self._choice
 
         # Entries created before the API-key switch have no key; the first
         # token fetch raises ConfigEntryAuthFailed so HA prompts for one.
@@ -283,6 +300,283 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         """Return the Kraken device ID of the EV (from the devices query)."""
         return _ev_device(self.data).get("id")
 
+    @property
+    def ev_vehicles(self) -> list[dict[str, Any]]:
+        """Every car on the account as of the last poll, the one in use first."""
+        return [
+            d
+            for d in ((self.data or {}).get("devices") or [])
+            if d.get("deviceType") == "ELECTRIC_VEHICLES"
+        ]
+
+    async def async_choose_vehicle(self, vehicle_id: str) -> None:
+        """Use this car from now on, and keep the choice across restarts.
+
+        Every read, write and plan then follows it (see _chosen_first). The
+        choice is stored with the entry, which doesn't reload it: only an
+        options change does. A write or replan already under way finishes
+        with the car it started on first: a replan's second step must go to
+        the car its first went to.
+
+        E.ON's cars are read fresh first, as before any write: the choice is
+        only made if E.ON lists the car right now, and nothing changes if it
+        doesn't or the read fails. The choice is then made in one step, with
+        nothing awaited in between, and the entities are refreshed after.
+
+        With more than one car on the account, choosing a car also hands smart
+        charging to it, for accounts where E.ON doesn't move to the plugged-in
+        car by itself: the other cars are suspended and this one resumed (see
+        _hand_smart_charging_to). If E.ON refuses any of that,
+        what was sent is undone and the choice isn't made.
+        Like every write, the actions and switches go to the car read fresh
+        from E.ON, so a refresh that fails afterwards can't send them to a car
+        that wasn't chosen. A car other than the one shown is also shown at
+        once, from the data already held (which has every car's settings), so
+        what's shown is never the car before even if that refresh is rate
+        limited. Its plan isn't held (plans are per car), so none is shown
+        until the refresh. Pinning the car already shown changes nothing shown.
+        """
+        async with self._prefs_lock:
+            listed = await self.async_graphql_query(
+                QUERY_DEVICE_PREFERENCES, {"accountNumber": self.account_number}
+            )
+            cars = [
+                d
+                for d in listed.get("devices") or []
+                if d.get("deviceType") == "ELECTRIC_VEHICLES"
+            ]
+            if not any(d.get("id") == vehicle_id for d in cars):
+                raise ServiceValidationError(
+                    f"E.ON Next has no car {vehicle_id} on this account; nothing "
+                    "was changed"
+                )
+            try:
+                changed = await self._hand_smart_charging_to(vehicle_id, cars)
+            except BaseException:
+                # A poll out meanwhile may have seen it half done
+                self._choice = object()
+                raise
+            self.chosen_vehicle_id = vehicle_id
+            self._choice = object()
+            self.hass.config_entries.async_update_entry(
+                self._entry, data={**self._entry.data, CONF_VEHICLE_ID: vehicle_id}
+            )
+            self._show_choice(vehicle_id, changed, cars)
+            self._refreshed_choice = self._choice
+        await self.async_refresh()
+
+    async def async_follow_automatically(self) -> None:
+        """Drop the choice and follow the car E.ON can smart charge (Automatic).
+
+        Nothing is sent to E.ON: every car's smart charging is left as it is.
+        Like a choice, it waits for a write under way, overtakes polls sent
+        before it and is stored with the entry, then the entities are
+        refreshed. Already on Automatic, nothing changes.
+        """
+        async with self._prefs_lock:
+            if self.chosen_vehicle_id is None:
+                return
+            self._forget_choice()
+            self._refreshed_choice = self._choice
+        await self.async_refresh()
+
+    def _forget_choice(self) -> None:
+        """Back to Automatic, kept across restarts.
+
+        Polls sent before it are overtaken, so one that still holds the
+        pinned car can't put it back in front.
+        """
+        self.chosen_vehicle_id = None
+        self._choice = object()
+        data = {**self._entry.data}
+        data.pop(CONF_VEHICLE_ID, None)
+        self.hass.config_entries.async_update_entry(self._entry, data=data)
+
+    def _show_choice(
+        self, vehicle_id: str, changed: dict[str, bool], cars: list[dict[str, Any]]
+    ) -> None:
+        """Show the chosen car, and what the hand-over changed, before the refresh.
+
+        changed maps each car to whether it is suspended now, as read just
+        now or as changed, so the Smart Charging switch is right even if the
+        refresh is rate limited. cars is E.ON's list read for the choice: if a
+        poll since then holds no such car, the car is shown as listed there,
+        never the car before. Choosing the car already shown, when that
+        changes nothing held, shows nothing new.
+        """
+        if self.ev_device_id != vehicle_id:
+            # Waiting for a plan checks the car written to against this
+            self._remember_device_id(vehicle_id)
+            # The previous car's plan, compared with this car's at the next
+            # poll, would look like a change: start afresh, as on a switch
+            self._announced_plan, self._plan_emptied = None, False
+            held = self.data or {}
+            devices = held.get("devices") or []
+            if held and not any(d.get("id") == vehicle_id for d in devices):
+                others = [
+                    d for d in devices if d.get("deviceType") != "ELECTRIC_VEHICLES"
+                ]
+                held = {**held, "devices": [*cars, *others]}
+            # Its preferences as E.ON holds them now, not as last polled, so no
+            # stale settings show and the next poll sees no outside change
+            fresh = next(c for c in cars if c.get("id") == vehicle_id)
+            shown = _chosen_first(held, vehicle_id)
+            shown = {
+                **shown,
+                "devices": [
+                    {
+                        **d,
+                        "preferences": fresh.get("preferences"),
+                        # Its state read just now too (what Automatic and the
+                        # charging-state entities go by); fields only a full
+                        # poll reads are kept
+                        "status": {
+                            **(d.get("status") or {}),
+                            **(fresh.get("status") or {}),
+                        },
+                    }
+                    if d.get("id") == vehicle_id
+                    else d
+                    for d in shown.get("devices") or []
+                ],
+                "flexPlannedDispatches": [],
+            }
+        else:
+            shown = self.data or {}
+            if _with_suspension(shown, changed) == shown:
+                return
+        self.async_set_updated_data(_with_legacy_keys(_with_suspension(shown, changed)))
+
+    async def _hand_smart_charging_to(
+        self, vehicle_id: str, cars: list[dict[str, Any]]
+    ) -> dict[str, bool]:
+        """Suspend smart charging on every other car and resume it on this one.
+
+        cars is E.ON's list read just now, with each car's isSuspended. Only
+        what needs changing is sent, so choosing the car that already has
+        smart charging sends nothing, and a lone car is left as it is (its
+        Smart Charging switch is the way to suspend or resume it). The others
+        are suspended first, as tested against E.ON: a car is never resumed
+        while another still holds smart charging. A car whose state E.ON
+        doesn't report is sent the change anyway. Returns each car sent a
+        change, and each car whose state E.ON reported, mapped to whether it is
+        suspended now.
+
+        If a step fails, every step tried, the failed one included (E.ON may
+        have made it before the answer was lost), is put back to the state
+        read before, newest first. A car whose state before wasn't reported
+        can't be put back, so it is left alone. HomeAssistantError says
+        whether everything was put back; either way the caller makes no
+        choice. Any other failure, cancellation included, puts the cars back
+        the same way and is then raised as it was.
+        """
+        fresh = {
+            d["id"]: suspended
+            for d in cars
+            if (suspended := _is_suspended(d)) is not None
+        }
+        if len(cars) < 2:
+            return fresh
+        steps = [
+            (d["id"], True, _is_suspended(d))
+            for d in cars
+            if d.get("id") != vehicle_id and _is_suspended(d) is not True
+        ]
+        [chosen] = [d for d in cars if d.get("id") == vehicle_id]
+        if _is_suspended(chosen) is not False:
+            steps.append((vehicle_id, False, _is_suspended(chosen)))
+        tried: list[tuple[str, bool, bool | None]] = []
+        try:
+            for step in steps:
+                tried.append(step)
+                await self._send_smart_control(step[0], step[1])
+        except (HomeAssistantError, aiohttp.ClientError, TimeoutError) as err:
+            try:
+                restored = await self._restore_uninterrupted(tried)
+            finally:
+                # What's shown may be half done (see the poll guard): read it
+                # again, even if the rollback was cancelled once it finished
+                self.hass.async_create_task(self.async_refresh())
+            raise HomeAssistantError(
+                f"Couldn't switch E.ON smart charging to car {vehicle_id}: {err}; "
+                + (
+                    "nothing was changed"
+                    if restored
+                    else "E.ON may have smart charging suspended on the wrong "
+                    "car: check each car's Smart Charging switch"
+                )
+            ) from err
+        except BaseException:
+            # Anything else: stopped part-way (Home Assistant shutting down, an
+            # automation restarted) or an answer that couldn't be read. Put
+            # the cars back regardless, so neither is left suspended, then let
+            # it carry on
+            try:
+                await self._restore_uninterrupted(tried)
+            finally:
+                # As above: what's shown may be half done
+                self.hass.async_create_task(self.async_refresh())
+            raise
+        return {**fresh, **{device_id: suspend for device_id, suspend, _ in steps}}
+
+    async def _send_smart_control(self, device_id: str, suspend: bool) -> None:
+        await self.async_graphql_mutation(
+            MUTATION_SMART_CONTROL,
+            {"deviceId": device_id, "action": "SUSPEND" if suspend else "UNSUSPEND"},
+        )
+
+    async def _restore_uninterrupted(
+        self, tried: list[tuple[str, bool, bool | None]]
+    ) -> bool:
+        """_restore_smart_control, finished even if this task is cancelled.
+
+        A cancellation meanwhile (an automation restarted again, Home
+        Assistant stopping) waits for the cars to be put back, keeping the
+        command lock till then, and is passed on after.
+        """
+        restore = asyncio.ensure_future(self._restore_smart_control(tried))
+        cancelled = False  # pragma: no mutate: None is falsy like False
+        while not restore.done():
+            try:
+                await asyncio.shield(restore)
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
+        return restore.result()
+
+    async def _restore_smart_control(
+        self, tried: list[tuple[str, bool, bool | None]]
+    ) -> bool:
+        """Put these cars back as they were, newest first. True if all were."""
+        restored = True
+        for device_id, _, before in reversed(tried):
+            if before is None:
+                _LOGGER.warning(
+                    "Couldn't put smart charging back on car %s: E.ON didn't say "
+                    "whether it was suspended before",
+                    device_id,
+                )
+                restored = False
+                continue
+            try:
+                await self._send_smart_control(device_id, before)
+            except Exception as err:  # every car must be tried, whatever went wrong
+                _LOGGER.warning(
+                    "Couldn't put smart charging back on car %s: %s", device_id, err
+                )
+                restored = False
+        return restored
+
+    @property
+    def command_lock(self) -> asyncio.Lock:
+        """Held while a command finds its car and is sent (see the switches).
+
+        The same lock as preference writes and async_choose_vehicle, so a
+        command can't find one car and then be sent after another is chosen.
+        """
+        return self._prefs_lock
+
     async def async_set_preferences(
         self, departure_time: str, target_soc: int, device_id: str
     ) -> None:
@@ -366,20 +660,24 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         expected_vehicle_id: str | None,
         expected_target: int | None = None,
         *,
+        car: str | None = None,
         device_id: str | None = None,
     ) -> dict[str, Any]:
         """async_set_charge_preferences, for a caller already holding _prefs_lock.
 
         With expected_target, nothing is sent unless E.ON still holds that
         target (TargetChangedError): a replan uses it so a change made in the
-        E.ON Next app part-way through isn't overwritten. With device_id, the
-        write goes to that car (one of several on the account) instead of the
-        one E.ON lists first.
+        E.ON Next app part-way through isn't overwritten. With car, that car is
+        read while E.ON lists it (see _async_read_preferences): a replan's
+        restore goes to the car it nudged. With device_id (a per-car control),
+        the write goes to that car, found by its ID, whichever car the EV
+        entities follow; the account is read in the usual order so a change
+        outside Home Assistant is judged against the car they follow.
         """
         self._prefs_version += 1
         self._prefs_writing += 1
         try:
-            now = await self._async_read_preferences()
+            now = await self._async_read_preferences(car)
             ev = (
                 _listed_car(now, device_id)
                 if device_id
@@ -447,7 +745,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             # Only the target is given: each write keeps the ready-by time E.ON holds
             try:
                 await self._async_write_preferences(
-                    nudge, None, False, vehicle_id, target
+                    nudge, None, False, vehicle_id, target, car=vehicle_id
                 )  # pragma: no mutate: None and False are both falsy
             except ServiceValidationError:
                 # Refused before anything was written
@@ -473,7 +771,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 ) from err
             try:
                 result = await self._async_write_preferences(
-                    target, None, False, vehicle_id, nudge
+                    target, None, False, vehicle_id, nudge, car=vehicle_id
                 )  # pragma: no mutate: None and False are both falsy
             except TargetChangedError as err:
                 # Someone set a target of their own after the nudge: keep it
@@ -660,10 +958,37 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
             },
         )
 
-    async def _async_read_preferences(self) -> dict[str, Any]:
-        """The account's devices with their preferences, as E.ON holds them now."""
-        return await self.async_graphql_query(
+    async def _async_read_preferences(self, car: str | None = None) -> dict[str, Any]:
+        """The account's devices with their preferences, as E.ON holds them now.
+
+        With car (the car a write or replan is on), that car is read while E.ON
+        lists it, so Automatic moving to another car part-way through can't
+        move the write. Otherwise it's the car to follow judged on this answer,
+        which has each car's smart-control state: a command sent just after
+        E.ON takes on another car goes to that car, as the next poll would.
+        """
+        # The pin as the command found it: a poll dropping it while this read
+        # is out mustn't let the command go to another car
+        chosen = self.chosen_vehicle_id
+        listed = await self.async_graphql_query(
             QUERY_DEVICE_PREFERENCES, {"accountNumber": self.account_number}
+        )
+        if (
+            not car
+            and chosen
+            and not any(d.get("id") == chosen for d in listed.get("devices") or [])
+        ):
+            # Pinned, but E.ON has dropped the car since the last poll: never
+            # send a pinned car's change to another car
+            raise ServiceValidationError(
+                f"E.ON Next no longer lists the chosen car {chosen}, so nothing "
+                "was changed. Choose a car (or Automatic) in Vehicle Choice"
+            )
+        # With no car E.ON is managing it's the car followed, never one E.ON
+        # lists first
+        return _chosen_first(
+            listed,
+            _car_to_follow(listed, car or chosen, self.device_id or self._followed),
         )
 
     async def _async_confirm_preferences(
@@ -691,11 +1016,16 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         for attempt in range(2):
             if attempt:
                 await asyncio.sleep(CONFIRM_RETRY_DELAY)
-            back = await self._async_read_preferences()
             ev = (
-                _listed_car(back, device_id, written=True)
+                _listed_car(
+                    await self._async_read_preferences(), device_id, written=True
+                )
                 if by_id
-                else _checked_vehicle(back, device_id, written=True)
+                else _checked_vehicle(
+                    await self._async_read_preferences(device_id),
+                    device_id,
+                    written=True,
+                )
             )
             schedules = _schedules_of(ev)
             if normalise_schedules(schedules) == expected:
@@ -835,10 +1165,26 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
     # ── DataUpdateCoordinator hook ─────────────────────────────────────────────
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """Fetch a fresh snapshot, keeping the last one through a rate limit."""
+        """Fetch a fresh snapshot, keeping the last one through a rate limit.
+
+        A poll overtaken by a choice (see _async_fetch) that then fails keeps
+        what's shown too: the choice has shown its car already, and the
+        refresh that follows it says whether that worked. The failure is about
+        the car before, so it mustn't make the entities unavailable. If that
+        refresh has failed already, the failure stands, rate limit or not. A
+        failed hand-over is followed by no such refresh, so a poll it overtook
+        is judged as any other.
+        """
+        choice = self._choice
         try:
             data = await self._async_fetch()
         except UpdateFailed as err:
+            if self._choice is not choice:
+                if not self.last_update_success:
+                    raise
+                if self._choice is self._refreshed_choice and self.data is not None:
+                    _LOGGER.debug("Poll overtaken by a vehicle choice failed: %s", err)
+                    return self.data
             return self._ride_out(err, (RATE_LIMIT_ERROR,), self._scan_interval)
         self._note_good_poll()
         return data
@@ -847,18 +1193,24 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
         """Fetch a fresh snapshot from the Kraken GraphQL API.
 
         With the EV's device ID known, one request fetches the devices and the
-        planned dispatches. When the linked vehicle changes (E.ON smart-charges one
-        car at a time and the app can switch between them) that request either
-        fails or returns the old car's dispatches, so the devices are fetched on
-        their own and the dispatches again for the new ID.
+        planned dispatches. When the car in use changes (the app can switch
+        car, E.ON can list another car first, or another car is chosen with the
+        Vehicle Choice select) that request either fails or returns the old
+        car's dispatches, so the devices are fetched on their own and the
+        dispatches again for the new ID.
         """
         prefs_version = self._prefs_version
+        chosen, choice = self.chosen_vehicle_id, self._choice
+        # The car the combined request's dispatches are for. self.device_id can
+        # change while it's out (an overlapping poll after a car is chosen), so
+        # the dispatches are checked against this, not against that
+        asked_for = self.device_id
         variables = {"accountNumber": self.account_number}
         data: dict[str, Any] | None = None
-        if self.device_id:
+        if asked_for:
             try:
                 data = await self._async_query_ev(
-                    True, {**variables, "deviceId": self.device_id}
+                    True, {**variables, "deviceId": asked_for}
                 )
             except UpdateFailed as err:
                 # A GraphQL error here is usually the stored device ID no longer
@@ -876,23 +1228,45 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                     raise
                 _LOGGER.debug("No EV device on the account (%s)", err)
                 data = {"devices": []}
-                # A stored ID that has gone must not be used for writes. If a car
-                # is linked again, the next poll finds it and stores its ID.
-                self.device_id = None
 
+        data = _chosen_first(
+            data, _car_to_follow(data, chosen, asked_for or self._followed)
+        )
         ev_id = _ev_device(data).get("id")
         if not ev_id:
             data = {**data, "flexPlannedDispatches": []}
-        elif ev_id != self.device_id or "flexPlannedDispatches" not in data:
+        elif ev_id != asked_for or "flexPlannedDispatches" not in data:
             # New or changed car, or the combined query failed and the fallback
             # had no dispatches. Without this the slots would read as empty for
             # a poll and smart_charging_scheduled would flicker off.
-            if ev_id != self.device_id:
-                self._remember_device_id(ev_id)
             data = {
                 **data,
                 **await self.async_graphql_query(QUERY_DISPATCHES, {"deviceId": ev_id}),
             }
+        if self._choice is not choice:
+            # A car was chosen while this poll was out, and is shown already:
+            # this answer is from before (the car before, or this car's smart
+            # charging before it was handed over), so keep what's shown and
+            # the ID stored with it. The refresh that follows a choice fetches
+            # it afresh. If that refresh has failed already, this answer
+            # mustn't mark the entities available again.
+            if not self.last_update_success:
+                raise UpdateFailed(
+                    "Answer from before a vehicle choice, whose refresh failed"
+                )
+            return self.data
+        if chosen and _ev_device(data) and ev_id != chosen:
+            # E.ON lists cars but not the chosen one: back to Automatic for good,
+            # so it isn't pinned again if it comes back. Not on an answer with
+            # no car, which E.ON gives briefly while it switches car
+            self._forget_choice()
+        if ev_id and ev_id != self.device_id:
+            self._remember_device_id(ev_id)
+        elif data.get("devices") == []:
+            # E.ON has no car: a stored ID that has gone must not be used for
+            # writes. If a car is linked again, the next poll stores its ID.
+            # Left until here so an overtaken poll can't clear a choice's ID.
+            self.device_id = None
 
         # Each car's own plan (several cars on one account)
         data = {**data, "ev_fleet": await self._async_fleet(data, ev_id)}
@@ -1063,7 +1437,7 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
 
     def _remember_device_id(self, device_id: str) -> None:
         """Store the EV's device ID (first sight, or a different car was linked)."""
-        self.device_id = device_id
+        self.device_id = self._followed = device_id
         self.hass.config_entries.async_update_entry(
             self._entry,
             data={**self._entry.data, CONF_DEVICE_ID: device_id},
@@ -1228,6 +1602,30 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
 # ── Response shaping ────────────────────────────────────────────────────────
 
 
+def _with_suspension(data: dict[str, Any], changed: dict[str, bool]) -> dict[str, Any]:
+    """data with these cars' isSuspended set, leaving data itself as it is."""
+    if not changed or not data.get("devices"):
+        return data
+    return {
+        **data,
+        "devices": [
+            {
+                **d,
+                "status": {**(d.get("status") or {}), "isSuspended": changed[d["id"]]},
+            }
+            if d.get("id") in changed
+            else d
+            for d in data.get("devices") or []
+        ],
+    }
+
+
+def _is_suspended(device: dict[str, Any]) -> bool | None:
+    """Whether E.ON has this device's smart charging suspended (None if unsaid)."""
+    value = (device.get("status") or {}).get("isSuspended")
+    return value if isinstance(value, bool) else None
+
+
 def _ev_device(data: dict[str, Any] | None) -> dict[str, Any]:
     """The first ELECTRIC_VEHICLES entry in data["devices"], or {}."""
     return next(
@@ -1238,6 +1636,47 @@ def _ev_device(data: dict[str, Any] | None) -> dict[str, Any]:
         ),
         {},
     )
+
+
+def _car_to_follow(
+    data: dict[str, Any], chosen: str | None, shown: str | None
+) -> str | None:
+    """The car the EV entities follow: the chosen one, else Automatic's pick.
+
+    Automatic (no choice, or a chosen car E.ON no longer lists) follows the
+    car E.ON is smart charging: the one car whose charging it is managing now
+    (SMART_CONTROL_MANAGED_STATES). With none or several, it stays on the car
+    shown, so the entities don't jump when a car is unplugged. With neither,
+    it's E.ON's first car.
+    """
+    cars = [
+        d
+        for d in data.get("devices") or []
+        if d.get("deviceType") == "ELECTRIC_VEHICLES"
+    ]
+    if chosen and any(d.get("id") == chosen for d in cars):
+        return chosen
+    managed = [
+        d.get("id")
+        for d in cars
+        if (d.get("status") or {}).get("currentState") in SMART_CONTROL_MANAGED_STATES
+    ]
+    return managed[0] if len(managed) == 1 else shown
+
+
+def _chosen_first(data: dict[str, Any], vehicle_id: str | None) -> dict[str, Any]:
+    """data with the chosen car moved to the front of its devices.
+
+    _ev_device takes the first car, so everything that reads or writes "the"
+    car follows the choice. Unchanged with no choice, or when E.ON no longer
+    lists the chosen car: then it's E.ON's first car, as before.
+    """
+    devices = data.get("devices") or []
+    chosen = [d for d in devices if vehicle_id and d.get("id") == vehicle_id]
+    if not chosen:
+        return data
+    rest = [d for d in devices if d.get("id") != vehicle_id]
+    return {**data, "devices": chosen + rest}
 
 
 class VehicleSwitchedError(HomeAssistantError):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -26,6 +27,7 @@ def _switch(device_id="DEV1", dispatches=(), linked="DEV1"):
         async_graphql_mutation=AsyncMock(),
         async_request_refresh=AsyncMock(),
         async_add_listener=lambda *a, **k: lambda: None,
+        command_lock=asyncio.Lock(),
     )
     switch = EonNextEVBoostChargeSwitch(coordinator)
     switch.async_write_ha_state = lambda: None
@@ -113,3 +115,18 @@ async def test_refuses_when_the_linked_car_cant_be_read(error) -> None:
     coord.async_graphql_mutation.assert_not_awaited()
     assert switch.is_on is True
     assert switch.assumed_state is False
+
+
+async def test_holds_the_command_lock_from_finding_the_car_to_sending() -> None:
+    # Another car can't be chosen in between
+    switch, coord = _switch()
+
+    async def locked(*_):
+        assert coord.command_lock.locked()
+        return "DEV1"
+
+    coord.async_linked_vehicle_id = AsyncMock(side_effect=locked)
+    coord.async_graphql_mutation = AsyncMock(side_effect=locked)
+    await switch.async_turn_on()
+    coord.async_graphql_mutation.assert_awaited_once()
+    assert not coord.command_lock.locked()
