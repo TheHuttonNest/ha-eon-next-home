@@ -279,3 +279,97 @@ async def test_a_poll_overlapping_a_write_keeps_every_cars_new_values(
 
     assert _target_shown(data, "CAR2") == 90
     assert _target_shown(data, "CAR1") == 100
+
+
+async def _poll(coord, answer):
+    """Run one poll that finds `answer` (two cars) at E.ON."""
+    with patch.object(
+        coord,
+        "async_graphql_query",
+        AsyncMock(return_value={**answer, "flexPlannedDispatches": []}),
+    ):
+        return await coord._async_update_data()
+
+
+def _reported(seen):
+    return [
+        (e.data["device_id"], e.data["changed_by"], e.data["target_charge"])
+        for e in seen
+    ]
+
+
+@pytest.mark.parametrize(
+    "answer, expected",
+    [
+        # Changed in the E.ON Next app: the car E.ON lists second
+        (
+            _two_cars(second=_week("04:00:00", 80.0)),
+            [("CAR2", "outside_home_assistant", 80)],
+        ),
+        # Both cars changed: each reported once, as its own car
+        (
+            _two_cars(first=_week("04:00:00", 90.0), second=_week("04:00:00", 80.0)),
+            [
+                ("CAR1", "outside_home_assistant", 90),
+                ("CAR2", "outside_home_assistant", 80),
+            ],
+        ),
+        # E.ON lists the cars the other way round, nothing changed
+        (
+            {"devices": list(reversed(_two_cars(second=_week())["devices"]))},
+            [],
+        ),
+    ],
+)
+async def test_an_outside_change_is_reported_for_every_car(
+    hass, make_coord, answer, expected
+) -> None:
+    coord = _coord(make_coord)
+    seen = []
+    hass.bus.async_listen(EVENT_PREFERENCES_CHANGED, seen.append)
+    await _poll(coord, answer)
+    await hass.async_block_till_done()
+    assert _reported(seen) == expected
+
+
+async def test_a_car_new_to_the_account_is_not_an_outside_change(
+    hass, make_coord
+) -> None:
+    coord = make_coord()
+    coord.data = coord_mod._with_legacy_keys({"devices": [_ev("CAR1", _week())]})
+    seen = []
+    hass.bus.async_listen(EVENT_PREFERENCES_CHANGED, seen.append)
+    await _poll(coord, _two_cars(second=_week("04:00:00", 80.0)))
+    await hass.async_block_till_done()
+    assert seen == []
+
+
+async def test_a_change_to_another_car_is_shown_before_a_write(
+    hass, make_coord
+) -> None:
+    """Writing one car finds the other changed in the app since the last poll.
+
+    It's reported then, and shown, so the next poll doesn't report it again.
+    """
+    coord = _coord(make_coord)
+    seen = []
+    hass.bus.async_listen(EVENT_PREFERENCES_CHANGED, seen.append)
+    changed = _week("04:00:00", 80.0)
+    await _set(
+        coord,
+        [
+            _two_cars(second=changed),
+            _two_cars(first=_week("04:00:00", 90.0), second=changed),
+        ],
+        car="CAR1",
+        target_soc=90,
+    )
+    await hass.async_block_till_done()
+    assert _reported(seen) == [
+        ("CAR2", "outside_home_assistant", 80),
+        ("CAR1", "home_assistant", 90),
+    ]
+    assert _target_shown(coord.data, "CAR2") == 80
+    await _poll(coord, _two_cars(first=_week("04:00:00", 90.0), second=changed))
+    await hass.async_block_till_done()
+    assert len(seen) == 2

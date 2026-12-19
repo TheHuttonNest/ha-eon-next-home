@@ -181,14 +181,14 @@ Both also take `wait_for_plan`. With it on, the action waits for E.ON to re-plan
 
 ### 📣 Events
 
-`eon_next_home_plan_changed` fires whenever a poll finds E.ON's planned charging slots have changed: a slot added, removed or moved. A slot whose kWh alone changes doesn't count, as E.ON recalculates that as the car charges, and nor does a slot finishing, as E.ON drops each slot from the plan once it's over. A plan that is suddenly emptied is only announced once the next poll finds it empty too, as E.ON clears the old slots before adding new ones; so a cleared plan is announced a poll later than other changes. The event data has `start`, `end`, `energy_kwh` and `slots` (as `wait_for_plan` returns them), the same as `previous_start`, `previous_end`, `previous_energy_kwh` and `previous_slots`, and `vehicle`, `device_id` and `config_entry_id`. As with the event below, nothing fires on the first poll or when E.ON switches to another car.
+`eon_next_home_plan_changed` fires whenever a poll finds E.ON's planned charging slots have changed: a slot added, removed or moved. A slot whose kWh alone changes doesn't count, as E.ON recalculates that as the car charges, and nor does a slot finishing, as E.ON drops each slot from the plan once it's over. A plan that is suddenly emptied is only announced once the next poll finds it empty too, as E.ON clears the old slots before adding new ones; so a cleared plan is announced a poll later than other changes. The event data has `start`, `end`, `energy_kwh` and `slots` (as `wait_for_plan` returns them), the same as `previous_start`, `previous_end`, `previous_energy_kwh` and `previous_slots`, and `vehicle`, `device_id` and `config_entry_id`. Nothing fires on the first poll or when E.ON switches to another car.
 
 `eon_next_home_preferences_changed` fires whenever the target charge or ready-by time changes. `changed_by` says who changed it:
 
 - `home_assistant`: this integration, once E.ON has confirmed the change
 - `outside_home_assistant`: the E.ON Next app, or E.ON itself. E.ON sometimes resets a car to its own defaults (e.g. 80% by 08:00) after syncing with it, which this catches at the next poll, or straight away if it happens to a change Home Assistant has just made
 
-The event data also has `target_charge`, `ready_by`, `same_every_day`, `previous_target_charge`, `previous_ready_by`, `vehicle`, `device_id` and `config_entry_id`. Nothing fires on the first poll after start-up or when E.ON switches to another car. To put your settings back when E.ON changes them:
+The event data also has `target_charge`, `ready_by`, `same_every_day`, `previous_target_charge`, `previous_ready_by`, `vehicle`, `device_id` and `config_entry_id`. With several cars on the account it fires for each car, with that car's `device_id`, wherever E.ON lists it. Nothing fires on the first poll after start-up, or for a car new to the account. To put your settings back when E.ON changes them:
 
 ```yaml
 triggers:
@@ -199,9 +199,12 @@ triggers:
 actions:
   - action: eon_next_home.set_charge_preferences
     data:
+      expected_vehicle_id: "{{ trigger.event.data.device_id }}"
       target_charge: 100
       ready_by: "04:00"
 ```
+
+`expected_vehicle_id` keeps this to the car that changed. The action sets the car E.ON lists first, so with several cars a change to another one stops it before anything is sent; that car's own Target Charge and Ready By controls set it instead.
 
 ---
 

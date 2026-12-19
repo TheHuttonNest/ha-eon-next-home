@@ -723,7 +723,7 @@ async def test_no_outside_change_is_reported(hass, make_coord, before, after) ->
     events = async_capture_events(hass, EVENT_PREFERENCES_CHANGED)
     assert (
         coord._note_outside_change(coord.data, {"devices": [after] if after else []})
-        is False
+        == []
     )
     await hass.async_block_till_done()
     assert events == []
@@ -969,9 +969,7 @@ async def test_a_change_is_reported_when_nothing_overlaps(hass, make_coord) -> N
     coord = _coord_with(make_coord, _week())
     assert coord._prefs_version == 0
     assert coord._prefs_writing == 0
-    assert (
-        coord._note_outside_change(coord.data, _held(_week("08:00:00", 80.0))) is True
-    )
+    assert coord._note_outside_change(coord.data, _held(_week("08:00:00", 80.0))) != []
 
 
 async def test_overlapping_writes_take_turns(hass, make_coord) -> None:

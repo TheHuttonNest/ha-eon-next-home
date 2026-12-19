@@ -385,9 +385,8 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
                 if device_id
                 else _checked_vehicle(now, expected_vehicle_id)
             )
-            if self._note_outside_change(self.data, now):
-                first = _ev_device(now)
-                self._show_schedules(first.get("id"), _schedules_of(first))
+            for changed in self._note_outside_change(self.data, now):
+                self._show_schedules(changed.get("id"), _schedules_of(changed))
             previous = _schedules_of(ev)
             current = describe_preferences(previous)
             if (
@@ -751,26 +750,34 @@ class EonNextEVCoordinator(RidesOutBlips, DataUpdateCoordinator[dict[str, Any]])
 
     def _note_outside_change(
         self, old: dict[str, Any] | None, new: dict[str, Any]
-    ) -> bool:
-        """Fire preferences_changed when E.ON's values have changed; True if so.
+    ) -> list[dict[str, Any]]:
+        """Fire preferences_changed for each car whose values E.ON has changed.
 
-        Nothing is reported when there was nothing to compare with (the first
-        poll), when the linked car changes, or when E.ON shows no preferences.
+        Cars are matched by device ID, so every car on the account is covered
+        wherever E.ON lists it. Returns the cars reported. Nothing is reported
+        for a car there was nothing to compare with (the first poll, or a car
+        new to the account), or one E.ON shows no preferences for.
         """
-        old_ev, new_ev = _ev_device(old), _ev_device(new)
-        if old_ev.get("id") != new_ev.get("id"):
-            return False
-        before, after = _schedules_of(old_ev), _schedules_of(new_ev)
-        normalised = normalise_schedules(after)
-        if not normalised or normalised == normalise_schedules(before):
-            return False
-        _LOGGER.info(
-            "E.ON Next's charging preferences were changed outside Home Assistant: %s -> %s",
-            _describe_for_humans(describe_preferences(before)),
-            _describe_for_humans(describe_preferences(after)),
-        )
-        self._fire_preferences_changed("outside_home_assistant", before, after, new_ev)
-        return True
+        shown = {d["id"]: d for d in fleet_cars(old)}
+        changed = []
+        for new_ev in fleet_cars(new):
+            if new_ev["id"] not in shown:
+                continue
+            before = _schedules_of(shown[new_ev["id"]])
+            after = _schedules_of(new_ev)
+            normalised = normalise_schedules(after)
+            if not normalised or normalised == normalise_schedules(before):
+                continue
+            _LOGGER.info(
+                "E.ON Next's charging preferences were changed outside Home Assistant: %s -> %s",
+                _describe_for_humans(describe_preferences(before)),
+                _describe_for_humans(describe_preferences(after)),
+            )
+            self._fire_preferences_changed(
+                "outside_home_assistant", before, after, new_ev
+            )
+            changed.append(new_ev)
+        return changed
 
     def _keep_shown_preferences(self, data: dict[str, Any]) -> dict[str, Any]:
         """data with each car's preferences as currently shown.
